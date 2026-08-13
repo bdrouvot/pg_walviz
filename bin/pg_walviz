@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+
+import os
+import sys
+
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from pg_walviz.server import main
+
+
+if __name__ == "__main__":
+    main()

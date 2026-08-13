@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pg_walviz</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="loading">Reading WAL metadata...</div>
+
+  <header class="app-header">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <strong>pg_walviz</strong>
+    </div>
+    <label class="segment-picker">
+      <span>Segment</span>
+      <select id="segment-select"></select>
+    </label>
+    <div id="global-summary" class="global-summary"></div>
+    <div id="decoder-status" class="status-badge"></div>
+  </header>
+
+  <div class="workspace">
+    <aside id="filter-pane" class="filter-pane">
+      <section>
+        <h2>Records</h2>
+        <label class="field-label" for="record-search">Search</label>
+        <input id="record-search" type="search" autocomplete="off"
+               placeholder="Page #, record #, LSN, type, description">
+
+        <label class="field-label" for="rmgr-filter">Resource manager</label>
+        <select id="rmgr-filter">
+          <option value="">All resource managers</option>
+        </select>
+
+        <div class="check-row">
+          <label><input id="fpi-filter" type="checkbox"> Full-page images</label>
+          <label><input id="crc-filter" type="checkbox"> CRC failures</label>
+        </div>
+      </section>
+
+      <section>
+        <h2>Segment</h2>
+        <dl id="segment-details" class="detail-list"></dl>
+      </section>
+
+      <section>
+        <h2>Physical Regions</h2>
+        <div class="legend">
+          <span><i class="swatch record"></i>Record</span>
+          <span><i class="swatch header"></i>Page header</span>
+          <span><i class="swatch padding"></i>Alignment</span>
+          <span><i class="swatch continuation"></i>Continuation</span>
+          <span><i class="swatch zero"></i>Zero-fill</span>
+          <span><i class="swatch invalid"></i>Unparsed</span>
+        </div>
+      </section>
+    </aside>
+
+    <div id="left-resizer" class="column-resizer" role="separator"
+         aria-label="Resize left sidebar" aria-orientation="vertical"
+         aria-controls="filter-pane" aria-valuemin="190" aria-valuenow="258"
+         tabindex="0" title="Drag to resize; double-click to reset"></div>
+
+    <main class="explorer">
+      <section class="segment-overview">
+        <div class="section-heading">
+          <div class="segment-heading-title">
+            <h1 id="segment-name">WAL segment</h1>
+            <span id="segment-range" class="muted mono"></span>
+          </div>
+          <div class="overview-actions">
+            <span id="overview-status" class="mono"></span>
+            <form id="page-jump-form" class="page-jump">
+              <label for="page-jump">Page</label>
+              <input id="page-jump" class="mono" type="number" min="0" step="1"
+                     required>
+              <button type="submit">Go</button>
+            </form>
+          </div>
+        </div>
+        <canvas id="segment-map" class="segment-map" height="76"></canvas>
+        <div class="map-scale">
+          <span id="scale-start" class="mono"></span>
+          <span id="scale-middle" class="mono"></span>
+          <span id="scale-end" class="mono"></span>
+        </div>
+      </section>
+
+      <section class="record-list-pane">
+        <div class="record-list-heading">
+          <h2>WAL Record Fragments</h2>
+          <div class="record-list-status">
+            <div class="fragment-nav" aria-label="Record fragment navigation">
+              <button id="fragment-prev" type="button"
+                      title="Previous record fragment"
+                      aria-label="Previous record fragment">&larr;</button>
+              <button id="fragment-next" type="button"
+                      title="Next record fragment"
+                      aria-label="Next record fragment">&rarr;</button>
+            </div>
+            <form id="record-jump-form" class="record-jump">
+              <label for="record-jump">Record #</label>
+              <input id="record-jump" class="mono" type="number" min="0" step="1"
+                     required>
+              <button type="submit">Go</button>
+            </form>
+            <span id="record-count" class="muted"></span>
+            <button id="clear-page-filter" type="button" hidden>All pages</button>
+          </div>
+        </div>
+        <div class="record-columns" aria-hidden="true">
+          <span>Page #</span>
+          <span>Record #</span>
+          <span>LSN</span>
+          <span>Resource manager</span>
+          <span>Record type / description</span>
+          <span>XID</span>
+          <span>Fragment</span>
+          <span>Block refs</span>
+          <span>FPI</span>
+        </div>
+        <div id="record-viewport" class="record-viewport" role="listbox" tabindex="0">
+          <div id="record-spacer" class="record-spacer"></div>
+          <div id="record-rows" class="record-rows"></div>
+        </div>
+      </section>
+
+      <div id="hex-resizer" class="pane-resizer" role="separator"
+           aria-label="Resize physical bytes panel" aria-orientation="horizontal"
+           aria-valuemin="140" aria-valuenow="260" tabindex="0"
+           title="Drag to resize; double-click to reset"></div>
+
+      <section id="hex-pane" class="hex-pane">
+        <div class="hex-toolbar">
+          <h2>Physical Bytes</h2>
+          <button id="hex-prev" type="button" title="Previous bytes">Prev</button>
+          <button id="hex-next" type="button" title="Next bytes">Next</button>
+          <label for="offset-jump">Offset / LSN</label>
+          <input id="offset-jump" class="mono" spellcheck="false">
+          <button id="offset-button" type="button"
+                  title="Jump to a file offset or LSN">Go</button>
+          <span id="hex-status" class="mono muted" role="status"
+                aria-live="polite"></span>
+        </div>
+        <div class="hex-scroll">
+          <table class="hex-table">
+            <tbody id="hex-table"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <div id="right-resizer" class="column-resizer" role="separator"
+         aria-label="Resize right sidebar" aria-orientation="vertical"
+         aria-controls="inspector" aria-valuemin="260" aria-valuenow="340"
+         tabindex="0" title="Drag to resize; double-click to reset"></div>
+
+    <aside id="inspector" class="inspector">
+      <section class="selection-header">
+        <span class="eyebrow">Selected record</span>
+        <h2 id="selection-lsn" class="mono">-</h2>
+        <div id="selection-type" class="selection-type"></div>
+      </section>
+
+      <section>
+        <h3>Physical Layout</h3>
+        <canvas id="record-map" class="record-map" height="48"></canvas>
+        <div id="layout-legend" class="layout-legend"></div>
+      </section>
+
+      <section>
+        <h3>Record Header</h3>
+        <dl id="record-details" class="detail-list"></dl>
+      </section>
+
+      <section>
+        <h3>Decoded Description</h3>
+        <p id="record-description" class="description muted">-</p>
+      </section>
+
+      <section>
+        <div class="section-line">
+          <h3>Block References</h3>
+          <span id="block-count" class="count-badge">0</span>
+        </div>
+        <div id="block-list" class="block-list"></div>
+      </section>
+
+      <section>
+        <div class="section-line">
+          <h3>Diagnostics</h3>
+          <span id="diagnostic-count" class="count-badge">0</span>
+        </div>
+        <div id="diagnostic-list" class="diagnostic-list"></div>
+      </section>
+    </aside>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
