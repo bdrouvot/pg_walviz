@@ -1,6 +1,7 @@
 "use strict";
 
 const ROW_HEIGHT = 34;
+const FRAGMENT_WINDOW = 200;
 const HEX_LENGTH = 256;
 const DEFAULT_HEX_PANE_HEIGHT = 260;
 const HEX_PANE_STORAGE_KEY = "pg_walviz.hexPaneHeight";
@@ -15,11 +16,16 @@ const state = {
   snapshot: null,
   selectedSegment: null,
   segmentPages: [],
-  segmentRecords: [],
   segmentFragments: [],
   segmentRegions: [],
   matchedFragments: [],
   filteredFragments: [],
+  fragmentTotal: 0,
+  fragmentOffset: 0,
+  fragmentRequest: 0,
+  loadedPageId: null,
+  filterTimer: null,
+  scrollTimer: null,
   selectedRecord: null,
   selectedFragment: null,
   selectedPage: null,
@@ -168,66 +174,164 @@ function fragmentMatchesFilters(item, filters) {
   return text.includes(filters.search);
 }
 
-function adjacentFragment(direction, candidates = state.matchedFragments) {
-  const selectedIndex = candidates.findIndex(
-    (item) => item.fragment === state.selectedFragment
-  );
-  if (selectedIndex >= 0) return candidates[selectedIndex + direction] || null;
-  if (direction > 0) {
-    return candidates.find(
-      (item) => item.fragment.file_offset > state.hexOffset
-    ) || null;
-  }
-  for (let index = candidates.length - 1; index >= 0; index -= 1) {
-    if (candidates[index].fragment.file_offset < state.hexOffset) {
-      return candidates[index];
-    }
-  }
-  return null;
-}
-
-function updateFragmentNavigation() {
-  if (!state.selectedSegment) return;
-  const candidates = state.matchedFragments;
-  $("#fragment-prev").disabled = !adjacentFragment(-1, candidates);
-  $("#fragment-next").disabled = !adjacentFragment(1, candidates);
-}
-
-function navigateFragment(direction) {
-  const target = adjacentFragment(direction);
-  if (!target) return;
-  selectPhysicalOffset(
-    target.fragment.file_offset,
-    { reveal: true }
-  );
-}
-
-function applyFilters(resetScroll = true) {
-  const filters = {
+function currentFilters() {
+  return {
     search: $("#record-search").value.trim().toLowerCase(),
     rmgr: $("#rmgr-filter").value,
     fpi: $("#fpi-filter").checked,
     crc: $("#crc-filter").checked,
   };
-  const scopedFragments = state.selectedPage
-    ? state.segmentFragments.filter(
-      (item) => item.page.id === state.selectedPage.id
-    )
-    : state.segmentFragments;
+}
+
+function sameFragment(left, right) {
+  return Boolean(left && right)
+    && left.segment_id === right.segment_id
+    && left.file_offset === right.file_offset
+    && left.size === right.size;
+}
+
+function normalizeFragmentItem(item, listIndex) {
+  const fragment = item.record.fragments.find(
+    (candidate) => sameFragment(candidate, item.fragment)
+  ) || item.fragment;
+  return {
+    record: item.record,
+    fragment,
+    page: state.segmentPages[item.page_index],
+    listIndex,
+  };
+}
+
+function fragmentQuery(offset, limit, includePage = true) {
+  const filters = currentFilters();
+  const query = new URLSearchParams({
+    offset: String(offset),
+    limit: String(limit),
+  });
+  if (includePage && state.selectedPage) {
+    query.set("page", String(state.selectedPage.index));
+  }
+  if (filters.search) query.set("search", filters.search);
+  if (filters.rmgr) query.set("rmgr", filters.rmgr);
+  if (filters.fpi) query.set("fpi", "1");
+  if (filters.crc) query.set("crc", "1");
+  return `/api/segment/${state.selectedSegment.id}/fragments?${query}`;
+}
+
+async function fetchFragmentWindow(offset, resetScroll = false) {
+  const request = ++state.fragmentRequest;
+  const response = await fetch(
+    fragmentQuery(offset, FRAGMENT_WINDOW, false),
+    { cache: "no-store" }
+  );
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const result = await response.json();
+  if (request !== state.fragmentRequest || state.selectedPage) return;
+  state.fragmentTotal = result.total;
+  state.fragmentOffset = result.offset;
+  state.filteredFragments = result.items.map(
+    (item, index) => normalizeFragmentItem(item, result.offset + index)
+  );
+  state.matchedFragments = state.filteredFragments;
+  $("#record-count").textContent =
+    `${formatNumber(result.total)} matching fragments`;
+  $("#record-spacer").style.height = `${result.total * ROW_HEIGHT}px`;
+  if (resetScroll) $("#record-viewport").scrollTop = 0;
+  renderVirtualRows();
+  updateFragmentNavigation();
+}
+
+async function loadPageFragments(page) {
+  const request = ++state.fragmentRequest;
+  const query = new URLSearchParams({
+    page: String(page.index),
+    offset: "0",
+    limit: "1000",
+  });
+  const response = await fetch(
+    `/api/segment/${state.selectedSegment.id}/fragments?${query}`,
+    { cache: "no-store" }
+  );
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const result = await response.json();
+  if (request !== state.fragmentRequest || state.selectedPage?.id !== page.id) {
+    return false;
+  }
+  state.segmentFragments = result.items.map(
+    (item, index) => normalizeFragmentItem(item, index)
+  ).sort(
+    (left, right) => left.fragment.file_offset - right.fragment.file_offset
+      || left.record.id - right.record.id
+  );
+  state.loadedPageId = page.id;
+  return true;
+}
+
+function updateFragmentNavigation() {
+  if (!state.selectedSegment) return;
+  const selected = state.filteredFragments.find(
+    (item) => sameFragment(item.fragment, state.selectedFragment)
+  );
+  const index = selected?.listIndex;
+  $("#fragment-prev").disabled = !Number.isInteger(index) || index <= 0;
+  $("#fragment-next").disabled =
+    !Number.isInteger(index) || index >= state.fragmentTotal - 1;
+}
+
+async function navigateFragment(direction) {
+  const selected = state.filteredFragments.find(
+    (item) => sameFragment(item.fragment, state.selectedFragment)
+  );
+  if (!selected) return;
+  const targetIndex = selected.listIndex + direction;
+  if (targetIndex < 0 || targetIndex >= state.fragmentTotal) return;
+  let target = state.filteredFragments.find(
+    (item) => item.listIndex === targetIndex
+  );
+  if (!target && !state.selectedPage) {
+    const response = await fetch(
+      fragmentQuery(targetIndex, 1, false),
+      { cache: "no-store" }
+    );
+    if (!response.ok) return;
+    const result = await response.json();
+    if (result.items.length) {
+      target = normalizeFragmentItem(result.items[0], targetIndex);
+    }
+  }
+  if (!target) return;
+  await selectPhysicalOffset(
+    target.fragment.file_offset,
+    { reveal: true }
+  );
+}
+
+async function applyFilters(resetScroll = true) {
+  if (!state.selectedPage) {
+    state.segmentFragments = [];
+    $("#clear-page-filter").hidden = true;
+    await fetchFragmentWindow(0, resetScroll);
+    updateOverviewStatus();
+    return;
+  }
+  const filters = currentFilters();
+  const scopedFragments = state.segmentFragments;
   state.matchedFragments = state.segmentFragments.filter(
     (item) => fragmentMatchesFilters(item, filters)
   );
-  state.filteredFragments = state.selectedPage
-    ? state.matchedFragments.filter(
-      (item) => item.page.id === state.selectedPage.id
-    )
-    : state.matchedFragments;
-  const pageLabel = state.selectedPage ? ` on page ${state.selectedPage.index}` : "";
+  state.filteredFragments = state.matchedFragments.map(
+    (item, index) => ({ ...item, listIndex: index })
+  );
+  state.fragmentTotal = state.filteredFragments.length;
+  state.fragmentOffset = 0;
   $("#record-count").textContent = `${
     formatNumber(state.filteredFragments.length)
-  } of ${formatNumber(scopedFragments.length)} fragments${pageLabel}`;
-  $("#clear-page-filter").hidden = !state.selectedPage;
-  $("#record-spacer").style.height = `${state.filteredFragments.length * ROW_HEIGHT}px`;
+  } of ${formatNumber(scopedFragments.length)} fragments on page ${
+    state.selectedPage.index
+  }`;
+  $("#clear-page-filter").hidden = false;
+  $("#record-spacer").style.height =
+    `${state.filteredFragments.length * ROW_HEIGHT}px`;
   if (resetScroll) $("#record-viewport").scrollTop = 0;
   updateOverviewStatus();
   renderVirtualRows();
@@ -235,18 +339,13 @@ function applyFilters(resetScroll = true) {
 }
 
 function renderVirtualRows() {
-  const viewport = $("#record-viewport");
   const rows = $("#record-rows");
-  const first = Math.max(0, Math.floor(viewport.scrollTop / ROW_HEIGHT) - 6);
-  const count = Math.ceil(viewport.clientHeight / ROW_HEIGHT) + 12;
-  const last = Math.min(state.filteredFragments.length, first + count);
   rows.replaceChildren();
-  for (let index = first; index < last; index += 1) {
-    const item = state.filteredFragments[index];
+  for (const item of state.filteredFragments) {
     const { record, fragment, page } = item;
-    const selected = fragment === state.selectedFragment;
+    const selected = sameFragment(fragment, state.selectedFragment);
     const row = element("div", "record-row");
-    row.style.top = `${index * ROW_HEIGHT}px`;
+    row.style.top = `${item.listIndex * ROW_HEIGHT}px`;
     row.setAttribute("role", "option");
     row.setAttribute("aria-selected", selected ? "true" : "false");
     if (selected) row.classList.add("selected");
@@ -279,9 +378,35 @@ function renderVirtualRows() {
     } | ${record.description || `${record.rmgr} ${record.record_type || ""}`}`;
     row.addEventListener(
       "click",
-      () => selectPhysicalOffset(fragment.file_offset)
+      () => selectPhysicalOffset(fragment.file_offset).catch(reportFragmentError)
     );
     rows.append(row);
+  }
+}
+
+function handleRecordScroll() {
+  if (state.selectedPage || !state.fragmentTotal) {
+    window.clearTimeout(state.scrollTimer);
+    renderVirtualRows();
+    return;
+  }
+  const viewport = $("#record-viewport");
+  const first = Math.max(0, Math.floor(viewport.scrollTop / ROW_HEIGHT) - 20);
+  const last = first + Math.ceil(viewport.clientHeight / ROW_HEIGHT) + 40;
+  const loadedEnd = state.fragmentOffset + state.filteredFragments.length;
+  if (first < state.fragmentOffset || last > loadedEnd) {
+    const offset = Math.min(
+      Math.max(0, first),
+      Math.max(0, state.fragmentTotal - FRAGMENT_WINDOW)
+    );
+    window.clearTimeout(state.scrollTimer);
+    state.scrollTimer = window.setTimeout(() => {
+      if (state.selectedPage) return;
+      fetchFragmentWindow(offset).catch(reportFragmentError);
+    }, 80);
+  } else {
+    window.clearTimeout(state.scrollTimer);
+    renderVirtualRows();
   }
 }
 
@@ -304,30 +429,31 @@ function drawSegmentMap() {
   context.fillStyle = "#e8ebe9";
   context.fillRect(0, 0, width, height);
 
-  state.segmentFragments.forEach(({ record, fragment }) => {
-    const x = fragment.file_offset / segment.size * width;
-    const span = Math.max(1, fragment.size / segment.size * width);
-    context.fillStyle = rmgrColors[record.rmid % rmgrColors.length];
-    context.fillRect(x, 0, span, height - 14);
-  });
+  const bins = segment.map_bins;
+  let runStart = 0;
+  for (let index = 1; index <= bins.length; index += 1) {
+    if (index < bins.length && bins[index] === bins[runStart]) continue;
+    const rmid = bins[runStart];
+    if (rmid >= 0) {
+      const x = runStart / bins.length * width;
+      const span = Math.max(1, (index - runStart) / bins.length * width);
+      context.fillStyle = rmgrColors[rmid % rmgrColors.length];
+      context.fillRect(x, 0, span, height - 14);
+    }
+    runStart = index;
+  }
 
   const special = state.snapshot.regions.filter((region) => region.segment_id === segment.id);
   const regionColors = {
-    "alignment-padding": "#e0a82e",
     "continuation": "#725ca8",
     "zero-fill": "#dce1de",
     "unparsed": "#b53a3a",
   };
   special.forEach((region) => {
     const x = region.file_offset / segment.size * width;
-    const span = Math.max(region.kind === "alignment-padding" ? 0.5 : 1,
-      region.size / segment.size * width);
+    const span = Math.max(1, region.size / segment.size * width);
     context.fillStyle = regionColors[region.kind];
-    if (region.kind === "alignment-padding") {
-      context.fillRect(x, height - 20, span, 6);
-    } else {
-      context.fillRect(x, 0, span, height - 14);
-    }
+    context.fillRect(x, 0, span, height - 14);
   });
 
   const pages = state.snapshot.pages.filter((page) => page.segment_id === segment.id);
@@ -479,17 +605,6 @@ function byteTooltip(value, fileOffset, component) {
   }
 
   if (region && !item) {
-    if (region.record_id !== null) {
-      const record = state.snapshot.records[region.record_id];
-      if (record?.id === region.record_id) {
-        lines.push(
-          `Record: #${record.id} | ${record.rmgr} | ${
-            record.record_type || `info ${hex(record.info, 2)}`
-          }`,
-          `Record LSN: ${record.lsn} | XID: ${record.xid}`
-        );
-      }
-    }
     lines.push(
       `Physical region: ${region.label} [${region.kind}]`,
       `Region offset: ${hex(fileOffset - region.file_offset)} of ${
@@ -506,11 +621,10 @@ function byteTooltip(value, fileOffset, component) {
 function updateOverviewStatus() {
   if (!state.selectedSegment) return;
   if (state.selectedPage) {
-    const count = state.segmentFragments.filter(
-      (item) => item.page.id === state.selectedPage.id
-    ).length;
     $("#overview-status").textContent =
-      `Page ${state.selectedPage.index} | ${formatNumber(count)} record fragments`;
+      `Page ${state.selectedPage.index} | ${
+        formatNumber(state.segmentFragments.length)
+      } record fragments`;
     return;
   }
   $("#overview-status").textContent = `${
@@ -519,12 +633,12 @@ function updateOverviewStatus() {
 }
 
 function revealFragment(fragment) {
-  const index = state.filteredFragments.findIndex(
-    (item) => item.fragment === fragment
+  const item = state.filteredFragments.find(
+    (candidate) => sameFragment(candidate.fragment, fragment)
   );
-  if (index < 0) return;
+  if (!item) return;
   const viewport = $("#record-viewport");
-  const top = index * ROW_HEIGHT;
+  const top = item.listIndex * ROW_HEIGHT;
   const bottom = top + ROW_HEIGHT;
   if (top < viewport.scrollTop) {
     viewport.scrollTop = top;
@@ -535,7 +649,11 @@ function revealFragment(fragment) {
 
 async function selectPhysicalOffset(
   requestedOffset,
-  { fallbackToFirstFragment = false, reveal = false } = {}
+  {
+    fallbackToFirstFragment = false,
+    reveal = false,
+    recordDetail = null,
+  } = {}
 ) {
   const offset = Math.max(
     0,
@@ -546,18 +664,23 @@ async function selectPhysicalOffset(
   const pageChanged = state.selectedPage?.id !== page.id;
   state.selectedPage = page;
   $("#page-jump").value = String(page.index);
-  if (pageChanged) {
-    applyFilters();
+  if (pageChanged || state.loadedPageId !== page.id) {
+    const loaded = await loadPageFragments(page);
+    if (!loaded || state.selectedPage?.id !== page.id) return null;
+    await applyFilters();
   } else {
     updateOverviewStatus();
   }
 
   const selected = fragmentAtOffset(offset)
     || (fallbackToFirstFragment
-      ? state.segmentFragments.find((item) => item.page.id === page.id)
+      ? state.segmentFragments[0]
       : null);
   if (selected) {
-    if (selected.fragment === state.selectedFragment && state.selectedDetail) {
+    if (
+      sameFragment(selected.fragment, state.selectedFragment)
+      && state.selectedDetail
+    ) {
       if (reveal) revealFragment(selected.fragment);
       renderVirtualRows();
       drawSegmentMap();
@@ -573,7 +696,8 @@ async function selectPhysicalOffset(
       selected.record,
       offset,
       selected.fragment,
-      reveal
+      reveal,
+      recordDetail?.id === selected.record.id ? recordDetail : null
     );
   }
 
@@ -597,7 +721,8 @@ async function selectRecord(
   record,
   requestedOffset = record.file_offset,
   fragment = null,
-  reveal = false
+  reveal = false,
+  loadedDetail = null
 ) {
   state.selectedRecord = record;
   state.selectedFragment = fragment;
@@ -609,15 +734,23 @@ async function selectRecord(
   updateFragmentNavigation();
   renderSelectionSummary(record);
   const request = ++state.detailRequest;
-  try {
-    const response = await fetch(`/api/record/${record.id}`, { cache: "no-store" });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const detail = await response.json();
-    if (request !== state.detailRequest) return;
-    record.crc_valid = detail.crc_valid;
-    state.selectedDetail = detail;
+  if (loadedDetail) {
+    record.crc_valid = loadedDetail.crc_valid;
+    state.selectedDetail = loadedDetail;
     renderVirtualRows();
-    renderRecordDetail(detail);
+    renderRecordDetail(loadedDetail);
+  }
+  try {
+    if (!loadedDetail) {
+      const response = await fetch(`/api/record/${record.id}`, { cache: "no-store" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const detail = await response.json();
+      if (request !== state.detailRequest) return;
+      record.crc_valid = detail.crc_valid;
+      state.selectedDetail = detail;
+      renderVirtualRows();
+      renderRecordDetail(detail);
+    }
   } catch (error) {
     if (request === state.detailRequest) {
       $("#record-description").textContent = `Unable to load record details: ${error.message}`;
@@ -884,36 +1017,26 @@ function renderHex(bytes, fileOffset) {
     }`;
 }
 
-function selectSegment(segmentId, selectInitialRecord = true) {
+async function selectSegment(segmentId, selectInitialRecord = true) {
   const segment = state.snapshot.segments.find((item) => item.id === segmentId);
   if (!segment) return;
+  state.fragmentRequest += 1;
+  state.detailRequest += 1;
   state.hexRequest += 1;
   state.hexOffset = 0;
   state.selectedSegment = segment;
   state.segmentPages = state.snapshot.pages
     .filter((page) => page.segment_id === segment.id)
     .sort((a, b) => a.file_offset - b.file_offset);
-  const pagesById = new Map(state.segmentPages.map((page) => [page.id, page]));
   state.segmentFragments = [];
-  state.snapshot.records.forEach((record) => {
-    record.fragments.forEach((fragment) => {
-      if (fragment.segment_id !== segment.id) return;
-      const page = pagesById.get(fragment.page_id);
-      if (page) state.segmentFragments.push({ record, fragment, page });
-    });
-  });
-  state.segmentFragments.sort(
-    (left, right) => left.fragment.file_offset - right.fragment.file_offset
-      || left.record.id - right.record.id
-  );
+  state.matchedFragments = [];
+  state.filteredFragments = [];
+  state.fragmentTotal = 0;
+  state.fragmentOffset = 0;
+  state.loadedPageId = null;
   state.segmentRegions = state.snapshot.regions
     .filter((region) => region.segment_id === segment.id)
     .sort((left, right) => left.file_offset - right.file_offset);
-  state.segmentRecords = [
-    ...new Map(
-      state.segmentFragments.map((item) => [item.record.id, item.record])
-    ).values(),
-  ];
   state.selectedRecord = null;
   state.selectedFragment = null;
   state.selectedPage = null;
@@ -924,36 +1047,40 @@ function selectSegment(segmentId, selectInitialRecord = true) {
   pageJump.max = String(Math.max(0, state.segmentPages.length - 1));
   pageJump.placeholder = `0-${Math.max(0, state.segmentPages.length - 1)}`;
   renderSegmentDetails();
-  applyFilters();
+  $("#record-spacer").style.height = "0";
+  $("#record-rows").replaceChildren();
+  $("#record-count").textContent = "";
+  updateOverviewStatus();
   drawSegmentMap();
-  if (selectInitialRecord && state.segmentFragments.length) {
-    const first = state.segmentFragments[0];
-    selectRecord(first.record, first.fragment.file_offset, first.fragment);
-  } else if (!state.segmentFragments.length) {
+  if (selectInitialRecord && state.segmentPages.length) {
+    await selectPage(state.segmentPages[0]);
+  } else if (!state.segmentPages.length) {
     clearRecordSelection("No records in this segment");
-    loadHex(0);
+    await loadHex(0);
   }
 }
 
 function populateResourceManagers() {
-  const managers = [...new Set(state.snapshot.records.map((record) => record.rmgr))].sort();
   const select = $("#rmgr-filter");
-  managers.forEach((manager) => {
+  state.snapshot.resource_managers.forEach((manager) => {
     const option = element("option", "", manager);
     option.value = manager;
     select.append(option);
   });
 }
 
-function goToRecord(record) {
+async function goToRecord(record) {
   const fragment = record.fragments.find(
     (item) => item.segment_id === state.selectedSegment.id
   ) || record.fragments[0];
   if (!fragment) return;
   if (fragment.segment_id !== state.selectedSegment.id) {
-    selectSegment(fragment.segment_id, false);
+    await selectSegment(fragment.segment_id, false);
   }
-  selectPhysicalOffset(fragment.file_offset, { reveal: true });
+  await selectPhysicalOffset(
+    fragment.file_offset,
+    { reveal: true, recordDetail: record }
+  );
 }
 
 function parseHexJump(value) {
@@ -1233,49 +1360,77 @@ function setupColumnResizers() {
   restoreSidePaneWidth("left");
 }
 
+function reportFragmentError(error) {
+  $("#record-count").textContent = `Unable to load fragments: ${error.message}`;
+}
+
+function refreshFilters(resetScroll = true) {
+  applyFilters(resetScroll).catch(reportFragmentError);
+}
+
 function setupEvents() {
   setupHexResizer();
   setupColumnResizers();
   $("#segment-select").addEventListener("change", (event) => {
-    selectSegment(Number(event.target.value));
+    selectSegment(Number(event.target.value)).catch(reportFragmentError);
   });
-  $("#record-search").addEventListener("input", applyFilters);
-  $("#rmgr-filter").addEventListener("change", applyFilters);
-  $("#fpi-filter").addEventListener("change", applyFilters);
-  $("#crc-filter").addEventListener("change", applyFilters);
-  $("#record-viewport").addEventListener("scroll", renderVirtualRows);
-  $("#fragment-prev").addEventListener("click", () => navigateFragment(-1));
-  $("#fragment-next").addEventListener("click", () => navigateFragment(1));
+  $("#record-search").addEventListener("input", () => {
+    if (!state.selectedPage) state.fragmentRequest += 1;
+    window.clearTimeout(state.filterTimer);
+    state.filterTimer = window.setTimeout(refreshFilters, 200);
+  });
+  $("#rmgr-filter").addEventListener("change", () => refreshFilters());
+  $("#fpi-filter").addEventListener("change", () => refreshFilters());
+  $("#crc-filter").addEventListener("change", () => refreshFilters());
+  $("#record-viewport").addEventListener("scroll", handleRecordScroll);
+  $("#fragment-prev").addEventListener("click", () => {
+    navigateFragment(-1).catch(reportFragmentError);
+  });
+  $("#fragment-next").addEventListener("click", () => {
+    navigateFragment(1).catch(reportFragmentError);
+  });
   $("#record-jump").addEventListener("input", (event) => {
     event.target.setCustomValidity("");
   });
-  $("#record-jump-form").addEventListener("submit", (event) => {
+  $("#record-jump-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const input = $("#record-jump");
     const recordId = Number(input.value);
-    const record = Number.isInteger(recordId)
-      ? state.snapshot.records[recordId]
-      : null;
-    if (!record || record.id !== recordId) {
+    const maximum = Math.max(0, state.snapshot.summary.record_count - 1);
+    if (
+      !Number.isInteger(recordId)
+      || recordId < 0
+      || recordId >= state.snapshot.summary.record_count
+    ) {
       input.setCustomValidity(
-        `Enter a record from 0 to ${Math.max(0, state.snapshot.records.length - 1)}`
+        `Enter a record from 0 to ${maximum}`
       );
       input.reportValidity();
       return;
     }
     input.setCustomValidity("");
-    goToRecord(record);
+    try {
+      const response = await fetch(`/api/record/${recordId}`, { cache: "no-store" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      await goToRecord(await response.json());
+    } catch (error) {
+      input.setCustomValidity(`Unable to load record: ${error.message}`);
+      input.reportValidity();
+    }
   });
   $("#clear-page-filter").addEventListener("click", () => {
+    state.fragmentRequest += 1;
     state.selectedPage = null;
+    state.loadedPageId = null;
+    state.segmentFragments = [];
     $("#page-jump").value = "";
-    applyFilters();
+    refreshFilters();
     drawSegmentMap();
   });
   $("#page-jump").addEventListener("input", (event) => {
     event.target.setCustomValidity("");
   });
-  $("#page-jump-form").addEventListener("submit", (event) => {
+  $("#page-jump-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const input = $("#page-jump");
     const pageIndex = Number(input.value);
@@ -1288,7 +1443,12 @@ function setupEvents() {
       return;
     }
     input.setCustomValidity("");
-    selectPage(page);
+    try {
+      await selectPage(page);
+    } catch (error) {
+      input.setCustomValidity(`Unable to load page: ${error.message}`);
+      input.reportValidity();
+    }
   });
   $("#segment-map").addEventListener("click", (event) => {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -1298,7 +1458,7 @@ function setupEvents() {
       Math.floor(ratio * state.selectedSegment.size)
     );
     const page = pageAtOffset(offset);
-    if (page) selectPage(page, offset);
+    if (page) selectPage(page, offset).catch(reportFragmentError);
   });
   $("#segment-map").addEventListener("mousemove", (event) => {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -1321,10 +1481,14 @@ function setupEvents() {
     event.currentTarget.title = details.join(" | ");
   });
   $("#hex-prev").addEventListener("click", () => {
-    selectPhysicalOffset(Math.max(0, state.hexOffset - HEX_LENGTH));
+    selectPhysicalOffset(
+      Math.max(0, state.hexOffset - HEX_LENGTH)
+    ).catch(reportFragmentError);
   });
   $("#hex-next").addEventListener("click", () => {
-    selectPhysicalOffset(state.hexOffset + HEX_LENGTH);
+    selectPhysicalOffset(
+      state.hexOffset + HEX_LENGTH
+    ).catch(reportFragmentError);
   });
   const jump = async () => {
     const input = $("#offset-jump");
@@ -1375,16 +1539,20 @@ async function start() {
     const response = await fetch("/api/snapshot", { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     state.snapshot = await response.json();
-    if (state.snapshot.schema_version !== 1) throw new Error("Unsupported metadata schema");
-    if (!state.snapshot.records.every((record) => Array.isArray(record.fragments))) {
+    if (
+      state.snapshot.schema_version !== 2
+      || !Array.isArray(state.snapshot.resource_managers)
+      || !state.snapshot.segments.every((segment) => Array.isArray(segment.map_bins))
+    ) {
       throw new Error("Viewer metadata is outdated; restart pg_walviz");
     }
     renderHeader();
     populateResourceManagers();
     const recordJump = $("#record-jump");
-    recordJump.max = String(Math.max(0, state.snapshot.records.length - 1));
-    recordJump.placeholder = `0-${Math.max(0, state.snapshot.records.length - 1)}`;
-    selectSegment(state.snapshot.segments[0].id);
+    const maximumRecord = Math.max(0, state.snapshot.summary.record_count - 1);
+    recordJump.max = String(maximumRecord);
+    recordJump.placeholder = `0-${maximumRecord}`;
+    await selectSegment(state.snapshot.segments[0].id);
     loading.remove();
     document.documentElement.dataset.ready = "true";
     console.info("pg_walviz viewer ready", state.snapshot.summary);

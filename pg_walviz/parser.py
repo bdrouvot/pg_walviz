@@ -272,9 +272,10 @@ def _detect_format(data, path):
 
 
 class WalParser(object):
-    def __init__(self, paths, validate_crc=True):
+    def __init__(self, paths, validate_crc=True, retain_record_details=True):
         self.paths = discover_segments(paths)
         self.validate_crc = validate_crc
+        self.retain_record_details = retain_record_details
         self.segments = []
         self.pages = []
         self.records = []
@@ -319,10 +320,9 @@ class WalParser(object):
                 1 for record in self.records if record["segment_id"] == segment["id"]
             )
             segment["padding_bytes"] = sum(
-                region["size"]
-                for region in self.regions
-                if region["segment_id"] == segment["id"]
-                and region["kind"] == "alignment-padding"
+                record["alignment_padding"]
+                for record in self.records
+                if record["alignment_segment_id"] == segment["id"]
             )
             segment["zero_fill_bytes"] = sum(
                 region["size"]
@@ -350,14 +350,9 @@ class WalParser(object):
                 "page_count": len(self.pages),
                 "record_count": len(self.records),
                 "record_bytes": sum(r["total_length"] for r in self.records),
-                "full_page_images": sum(
-                    sum(1 for block in r["blocks"] if block["has_image"])
-                    for r in self.records
-                ),
+                "full_page_images": sum(r["full_page_images"] for r in self.records),
                 "padding_bytes": sum(
-                    r["size"]
-                    for r in self.regions
-                    if r["kind"] == "alignment-padding"
+                    r["alignment_padding"] for r in self.records
                 ),
                 "crc_failures": crc_failures,
                 "crc_unchecked": crc_unchecked,
@@ -594,6 +589,7 @@ class WalParser(object):
             self._cover_fragments(record["fragments"])
             padded_end = align(end_lsn)
             record["alignment_padding"] = padded_end - end_lsn
+            record["alignment_segment_id"] = record["fragments"][-1]["segment_id"]
             if padded_end > end_lsn:
                 try:
                     _, padding_fragments, _ = self._read_logical(
@@ -601,14 +597,10 @@ class WalParser(object):
                         padded_end - end_lsn,
                         check_continuations=False,
                     )
-                    self._regions_for_fragments(
-                        padding_fragments,
-                        0,
-                        padded_end - end_lsn,
-                        "alignment-padding",
-                        "MAXALIGN padding",
-                        record_id=record["id"],
-                    )
+                    self._cover_fragments(padding_fragments)
+                    record["alignment_segment_id"] = padding_fragments[-1][
+                        "segment_id"
+                    ]
                 except WalFormatError:
                     pass
             current = padded_end
@@ -699,7 +691,7 @@ class WalParser(object):
         record_id = len(self.records)
         segment, file_offset = self._locate_lsn(lsn)
         profile = format_segment["_profile"]
-        components, blocks, main_length, decode_error = self._decode_layout(
+        components, blocks, main_length, decode_error = self.decode_layout(
             data, endian, profile, format_segment["block_size"]
         )
         rmgr_names = profile["rmgr_names"]
@@ -738,14 +730,17 @@ class WalParser(object):
             ),
             "crc_source": "native" if calculated_crc is not None else None,
             "fragments": fragments,
-            "components": components,
-            "blocks": blocks,
+            "block_count": len(blocks),
+            "full_page_images": sum(1 for block in blocks if block["has_image"]),
             "main_data_length": main_length,
             "decode_error": decode_error,
             "record_type": None,
             "description": None,
             "resource_manager_length": None,
         }
+        if self.retain_record_details:
+            record["components"] = components
+            record["blocks"] = blocks
         if calculated_crc is not None and stored_crc != calculated_crc:
             self._diagnostic(
                 "error",
@@ -767,7 +762,8 @@ class WalParser(object):
             )
         return record
 
-    def _decode_layout(self, data, endian, profile, block_size):
+    @classmethod
+    def decode_layout(cls, data, endian, profile, block_size):
         total = len(data)
         cursor = RECORD_HEADER
         data_total = 0
@@ -790,7 +786,7 @@ class WalParser(object):
                 header_start = cursor
                 cursor += 1
                 if block_id == BLOCK_ID_DATA_SHORT:
-                    self._require(data, cursor, 1)
+                    cls._require(data, cursor, 1)
                     main_length = data[cursor]
                     if not isinstance(main_length, int):
                         main_length = ord(main_length)
@@ -806,7 +802,7 @@ class WalParser(object):
                     )
                     break
                 if block_id == BLOCK_ID_DATA_LONG:
-                    self._require(data, cursor, 4)
+                    cls._require(data, cursor, 4)
                     main_length = struct.unpack_from(endian + "I", data, cursor)[0]
                     cursor += 4
                     data_total += main_length
@@ -820,7 +816,7 @@ class WalParser(object):
                     )
                     break
                 if block_id == BLOCK_ID_ORIGIN:
-                    self._require(data, cursor, 2)
+                    cls._require(data, cursor, 2)
                     origin = struct.unpack_from(endian + "H", data, cursor)[0]
                     cursor += 2
                     components.append(
@@ -833,7 +829,7 @@ class WalParser(object):
                     )
                     continue
                 if block_id == BLOCK_ID_TOPLEVEL_XID:
-                    self._require(data, cursor, 4)
+                    cls._require(data, cursor, 4)
                     top_xid = struct.unpack_from(endian + "I", data, cursor)[0]
                     cursor += 4
                     components.append(
@@ -847,7 +843,7 @@ class WalParser(object):
                     continue
                 if block_id > MAX_BLOCK_ID:
                     raise WalFormatError("invalid block ID %d" % block_id)
-                self._require(data, cursor, 3)
+                cls._require(data, cursor, 3)
                 fork_flags = data[cursor]
                 if not isinstance(fork_flags, int):
                     fork_flags = ord(fork_flags)
@@ -889,7 +885,7 @@ class WalParser(object):
                 data_total += data_length
                 if has_image:
                     image_start = cursor
-                    self._require(data, cursor, 5)
+                    cls._require(data, cursor, 5)
                     image_length, hole_offset, image_info = struct.unpack_from(
                         endian + "HHB", data, cursor
                     )
@@ -912,7 +908,7 @@ class WalParser(object):
                         )
                     compression = compression[0] if compression else None
                     if compression and image_info & BKPIMAGE_HAS_HOLE:
-                        self._require(data, cursor, 2)
+                        cls._require(data, cursor, 2)
                         hole_length = struct.unpack_from(endian + "H", data, cursor)[0]
                         cursor += 2
                     elif not compression and image_info & BKPIMAGE_HAS_HOLE:
@@ -944,7 +940,7 @@ class WalParser(object):
                     )
                 if not fork_flags & BKPBLOCK_SAME_REL:
                     locator_start = cursor
-                    self._require(data, cursor, 12)
+                    cls._require(data, cursor, 12)
                     locator = struct.unpack_from(endian + "III", data, cursor)
                     cursor += 12
                     components.append(
@@ -960,7 +956,7 @@ class WalParser(object):
                         "block %d uses SAME_REL without a previous relation" % block_id
                     )
                 block_number_start = cursor
-                self._require(data, cursor, 4)
+                cls._require(data, cursor, 4)
                 block_number = struct.unpack_from(endian + "I", data, cursor)[0]
                 cursor += 4
                 block["relation"] = {
@@ -1186,5 +1182,9 @@ class WalParser(object):
         )
 
 
-def parse_segments(paths, validate_crc=True):
-    return WalParser(paths, validate_crc=validate_crc).parse()
+def parse_segments(paths, validate_crc=True, retain_record_details=True):
+    return WalParser(
+        paths,
+        validate_crc=validate_crc,
+        retain_record_details=retain_record_details,
+    ).parse()

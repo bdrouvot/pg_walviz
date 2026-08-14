@@ -59,6 +59,7 @@ def parse_one_record(
     page_flags=XLP_LONG_HEADER,
     rmid=0,
     validate_crc=True,
+    retain_record_details=True,
 ):
     with tempfile.TemporaryDirectory() as directory:
         data = bytearray(BLOCK_SIZE)
@@ -68,6 +69,7 @@ def parse_one_record(
         return parse_segments(
             [write_segment(directory, data)],
             validate_crc=validate_crc,
+            retain_record_details=retain_record_details,
         )
 
 
@@ -100,6 +102,19 @@ class ParserTest(unittest.TestCase):
         self.assertIsNone(parsed["crc_valid"])
         self.assertIsNone(parsed["crc_source"])
         self.assertEqual(snapshot["summary"]["crc_unchecked"], 1)
+
+    def test_record_details_can_be_deferred(self):
+        snapshot = parse_one_record(
+            MAGIC,
+            image_payload(0x02 | 0x04),
+            retain_record_details=False,
+        )
+
+        parsed = snapshot["records"][0]
+        self.assertNotIn("components", parsed)
+        self.assertNotIn("blocks", parsed)
+        self.assertEqual(parsed["block_count"], 1)
+        self.assertEqual(parsed["full_page_images"], 1)
 
     def test_recognizes_every_supported_format(self):
         self.assertEqual(
@@ -231,12 +246,13 @@ class ParserTest(unittest.TestCase):
             [item["kind"] for item in parsed["components"]],
             ["record-header", "main-data-header", "main-data"],
         )
-        padding = [
-            region
-            for region in snapshot["regions"]
-            if region["kind"] == "alignment-padding"
-        ]
-        self.assertEqual(sum(region["size"] for region in padding), 3)
+        self.assertEqual(snapshot["summary"]["padding_bytes"], 3)
+        self.assertFalse(
+            any(
+                region["kind"] == "alignment-padding"
+                for region in snapshot["regions"]
+            )
+        )
 
     def test_record_crosses_page_header(self):
         with tempfile.TemporaryDirectory() as directory:

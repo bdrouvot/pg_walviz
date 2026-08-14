@@ -83,21 +83,23 @@ Use `--pg-waldump none` when only physical decoding is required.
 
 ## Views
 
-- The segment map displays record-fragment coverage, WAL page headers,
-  continuations, inferred `MAXALIGN` padding, zero-filled space, and unparsed
-  bytes across the entire segment. Clicking it selects the corresponding WAL
-  page and physical byte offset. A page-number field provides direct access.
-- The virtualized fragment list has one row for each `(WAL page, record)`
-  pair. A record spanning several pages therefore appears on several rows with
-  the same record number. The list filters by page, record number, LSN,
-  resource manager, record type, description, transaction, full-page image
-  presence, and confirmed CRC failure.
+- The segment map displays binned record-fragment coverage, WAL page headers,
+  continuations, zero-filled space, and unparsed bytes across the entire
+  segment. Clicking it selects the corresponding WAL page and physical byte
+  offset. A page-number field provides direct access.
+- The fragment list has one row for each `(WAL page, record)` pair. A record
+  spanning several pages therefore appears on several rows with the same
+  record number. Selecting a page loads its fragment metadata. The All pages
+  view loads virtualized 200-row windows and applies its filters on the
+  server. The list filters by page, record number, LSN, resource manager,
+  record type, description, transaction, full-page image presence, and
+  confirmed CRC failure.
 - Record-number lookup and previous/next-fragment controls select the
   corresponding page, record inspector, and physical bytes. Byte-range
   navigation likewise updates the selected page and record fragment.
-- The record inspector shows physical fragmentation, CRC values and validation
-  source, main data, relation block references, image compression, omitted
-  holes, and flags.
+- The record inspector loads the selected record's full physical layout on
+  demand. It shows fragmentation, CRC values and validation source, main data,
+  relation block references, image compression, omitted holes, and flags.
 - The Physical Layout and Physical Bytes views use matching colors for record
   headers, block-reference fields, full-page images, block data, main data,
   and alignment padding.
@@ -241,26 +243,26 @@ physical parser's assumptions.
 ### Resource usage and browser behavior
 
 - All selected segment contents are read into memory before physical parsing.
-  Parsed records, regions, and captured `pg_waldump` output require additional
-  memory.
-- The browser receives a compact index for every parsed record. Fragment rows
-  are virtualized, but fragment geometry, JSON transfer, and browser memory
-  still grow with the total record and fragment count.
-- Browser startup is not currently lazy. After server-side parsing finishes,
-  `/api/snapshot` sends page, record, fragment, region, and diagnostic metadata
-  for the complete input set in one JSON response. With large segments or
-  multi-segment input, the browser can remain at `Reading WAL metadata...`
-  while downloading and parsing that response.
+  Compact record summaries, fragment indexes, regions, and captured
+  `pg_waldump` output require additional server memory.
+- The initial browser snapshot contains segment summaries, pages, a binned
+  segment map, special regions, and diagnostics. It does not contain the full
+  record index.
+- Fragment metadata is loaded when a page is selected. The All pages view
+  requests filtered, paginated windows. Full record components and block
+  references are reconstructed from the WAL bytes only when that record is
+  selected.
 - For large input, inspect one segment file at a time rather than an entire
   directory. `--pg-waldump none` avoids description enrichment and can reduce
-  server startup time, but it does not reduce the physical metadata sent to
-  the browser. Page-by-page metadata loading is not yet implemented.
+  server startup time and memory.
 - The full-segment map compresses many pages and records into the available
   screen width. A visible pixel can represent multiple physical objects; use
   page selection and Physical Bytes for exact inspection.
 - Large segment sizes, many segments, or WAL containing many small records can
-  cause long startup times and high memory use. The current implementation is
-  intended for focused inspection of a small number of segments.
+  still cause long server startup times and high server memory use. Metadata
+  loading reduces initial JSON transfer and browser memory; it does not make
+  physical parsing or `pg_waldump` enrichment lazy. The current implementation
+  is intended for focused inspection of a small number of segments.
 - The viewer requires a modern browser with JavaScript modules, `BigInt`,
   `fetch`, canvas, CSS `color-mix()`, and HTTP range support.
 
