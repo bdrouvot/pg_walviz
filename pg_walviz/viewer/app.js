@@ -154,7 +154,7 @@ function fragmentMatchesFilters(item, filters) {
   const { record, page } = item;
   if (filters.rmgr && record.rmgr !== filters.rmgr) return false;
   if (filters.fpi && !record.full_page_images) return false;
-  if (filters.crc && record.crc_valid) return false;
+  if (filters.crc && record.crc_valid !== false) return false;
   if (!filters.search) return true;
   const text = [
     page.index,
@@ -250,7 +250,7 @@ function renderVirtualRows() {
     row.setAttribute("role", "option");
     row.setAttribute("aria-selected", selected ? "true" : "false");
     if (selected) row.classList.add("selected");
-    if (!record.crc_valid) row.classList.add("bad-crc");
+    if (record.crc_valid === false) row.classList.add("bad-crc");
 
     const manager = element("span", "record-kind");
     const dot = element("i", "rmgr-dot");
@@ -614,7 +614,9 @@ async function selectRecord(
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const detail = await response.json();
     if (request !== state.detailRequest) return;
+    record.crc_valid = detail.crc_valid;
     state.selectedDetail = detail;
+    renderVirtualRows();
     renderRecordDetail(detail);
   } catch (error) {
     if (request === state.detailRequest) {
@@ -681,8 +683,13 @@ function renderRecordDetail(record) {
   addDetail(details, "Rmgr ID", record.rmid);
   addDetail(details, "Info", hex(record.info, 2));
   addDetail(details, "Stored CRC", record.crc);
-  addDetail(details, "Calculated CRC", record.calculated_crc);
-  addDetail(details, "CRC valid", record.crc_valid ? "yes" : "NO");
+  addDetail(details, "Calculated CRC", record.calculated_crc || "not calculated");
+  addDetail(
+    details,
+    "CRC valid",
+    record.crc_valid === null ? "not checked" : record.crc_valid ? "yes" : "NO"
+  );
+  addDetail(details, "CRC checked by", record.crc_source || "-");
   addDetail(details, "Main data", `${record.main_data_length} B`);
   $("#record-description").textContent = record.description || "No pg_waldump description";
   renderBlocks(record.blocks);

@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__
 from .decoder import enrich_snapshot, resolve_pg_waldump
-from .parser import WalFormatError, parse_segments
+from .parser import RECORD_HEADER, WalFormatError, crc32c, parse_segments
 
 
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
@@ -117,6 +117,32 @@ def public_snapshot(snapshot):
     }
 
 
+def validate_record_crc(record, segment_paths):
+    if record["crc_valid"] is not None:
+        return record
+    data = bytearray()
+    for fragment in record["fragments"]:
+        path = segment_paths[fragment["segment_id"]]
+        with open(path, "rb") as stream:
+            stream.seek(fragment["file_offset"])
+            chunk = stream.read(fragment["size"])
+        if len(chunk) != fragment["size"]:
+            raise OSError(
+                "short read while validating record %d" % record["id"]
+            )
+        data.extend(chunk)
+    if len(data) != record["total_length"]:
+        raise OSError(
+            "record %d has %d bytes, expected %d"
+            % (record["id"], len(data), record["total_length"])
+        )
+    calculated = crc32c((data[RECORD_HEADER:], data[:20]))
+    record["calculated_crc"] = "0x%08X" % calculated
+    record["crc_valid"] = int(record["crc"], 16) == calculated
+    record["crc_source"] = "on demand"
+    return record
+
+
 class WalvizServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -126,10 +152,21 @@ class WalvizServer(ThreadingHTTPServer):
             public_snapshot(snapshot), separators=(",", ":"), sort_keys=False
         ).encode("utf-8")
         self.record_bytes = {}
+        self.record_lock = threading.Lock()
         self.segment_paths = {
             segment["id"]: segment["path"] for segment in snapshot["segments"]
         }
         super(WalvizServer, self).__init__(address, WalvizHandler)
+
+    def record_payload(self, record):
+        record_id = record["id"]
+        with self.record_lock:
+            data = self.record_bytes.get(record_id)
+            if data is None:
+                validate_record_crc(record, self.segment_paths)
+                data = json.dumps(record, separators=(",", ":")).encode("utf-8")
+                self.record_bytes[record_id] = data
+            return data
 
 
 class WalvizHandler(BaseHTTPRequestHandler):
@@ -155,10 +192,10 @@ class WalvizHandler(BaseHTTPRequestHandler):
                     raise KeyError
             except (ValueError, KeyError, IndexError):
                 return self.send_error(404, "Unknown record")
-            data = self.server.record_bytes.get(record_id)
-            if data is None:
-                data = json.dumps(record, separators=(",", ":")).encode("utf-8")
-                self.server.record_bytes[record_id] = data
+            try:
+                data = self.server.record_payload(record)
+            except OSError as error:
+                return self.send_error(500, str(error))
             return self._send_bytes(data, "application/json", head_only)
         if path.startswith("/api/segment/"):
             try:
@@ -262,9 +299,9 @@ def run_server(snapshot, host, port, open_browser):
 def main(argv=None):
     arguments = build_argument_parser().parse_args(argv)
     try:
-        print("Reading WAL segments...", file=sys.stderr)
-        snapshot = parse_segments(arguments.paths)
         executable = resolve_pg_waldump(arguments.pg_waldump)
+        print("Reading WAL segments...", file=sys.stderr)
+        snapshot = parse_segments(arguments.paths, validate_crc=False)
         if executable:
             print("Decoding record descriptions with pg_waldump...", file=sys.stderr)
         enrich_snapshot(snapshot, executable)

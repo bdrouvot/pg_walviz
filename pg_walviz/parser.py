@@ -272,14 +272,16 @@ def _detect_format(data, path):
 
 
 class WalParser(object):
-    def __init__(self, paths):
+    def __init__(self, paths, validate_crc=True):
         self.paths = discover_segments(paths)
+        self.validate_crc = validate_crc
         self.segments = []
         self.pages = []
         self.records = []
         self.regions = []
         self.diagnostics = []
         self._page_by_lsn = {}
+        self._coverage_by_page = {}
         self._region_id = 0
 
     def parse(self):
@@ -336,6 +338,9 @@ class WalParser(object):
         crc_failures = sum(
             1 for record in self.records if record["crc_valid"] is False
         )
+        crc_unchecked = sum(
+            1 for record in self.records if record["crc_valid"] is None
+        )
         return {
             "schema_version": 1,
             "created_at": datetime.datetime.utcnow().replace(microsecond=0).isoformat()
@@ -355,6 +360,7 @@ class WalParser(object):
                     if r["kind"] == "alignment-padding"
                 ),
                 "crc_failures": crc_failures,
+                "crc_unchecked": crc_unchecked,
             },
             "segments": self.segments,
             "pages": self.pages,
@@ -585,7 +591,7 @@ class WalParser(object):
                 break
             record = self._decode_record(current, record_data, fragments, first)
             self.records.append(record)
-            self._map_record_regions(record)
+            self._cover_fragments(record["fragments"])
             padded_end = align(end_lsn)
             record["alignment_padding"] = padded_end - end_lsn
             if padded_end > end_lsn:
@@ -685,7 +691,11 @@ class WalParser(object):
         total_length, xid, previous, info, rmid, stored_crc = struct.unpack_from(
             endian + "IIQBB2xI", data, 0
         )
-        calculated_crc = crc32c((data[RECORD_HEADER:], data[:20]))
+        calculated_crc = (
+            crc32c((data[RECORD_HEADER:], data[:20]))
+            if self.validate_crc
+            else None
+        )
         record_id = len(self.records)
         segment, file_offset = self._locate_lsn(lsn)
         profile = format_segment["_profile"]
@@ -720,8 +730,13 @@ class WalParser(object):
             "rmid": rmid,
             "rmgr": rmgr,
             "crc": "0x%08X" % stored_crc,
-            "calculated_crc": "0x%08X" % calculated_crc,
-            "crc_valid": stored_crc == calculated_crc,
+            "calculated_crc": (
+                "0x%08X" % calculated_crc if calculated_crc is not None else None
+            ),
+            "crc_valid": (
+                stored_crc == calculated_crc if calculated_crc is not None else None
+            ),
+            "crc_source": "native" if calculated_crc is not None else None,
             "fragments": fragments,
             "components": components,
             "blocks": blocks,
@@ -731,7 +746,7 @@ class WalParser(object):
             "description": None,
             "resource_manager_length": None,
         }
-        if stored_crc != calculated_crc:
+        if calculated_crc is not None and stored_crc != calculated_crc:
             self._diagnostic(
                 "error",
                 "crc-mismatch",
@@ -1024,15 +1039,13 @@ class WalParser(object):
         if offset + size > len(data):
             raise WalFormatError("record ends inside a fragment header")
 
-    def _map_record_regions(self, record):
-        for component in record["components"]:
-            self._regions_for_fragments(
-                record["fragments"],
-                component["logical_offset"],
-                component["size"],
-                component["kind"],
-                component["label"],
-                record_id=record["id"],
+    def _cover_fragments(self, fragments):
+        for fragment in fragments:
+            self._coverage_by_page.setdefault(fragment["page_id"], []).append(
+                (
+                    fragment["file_offset"],
+                    fragment["file_offset"] + fragment["size"],
+                )
             )
 
     def _regions_for_fragments(
@@ -1079,6 +1092,14 @@ class WalParser(object):
     ):
         if size <= 0:
             return
+        if page_id is not None and kind not in (
+            "page-header",
+            "zero-fill",
+            "unparsed",
+        ):
+            self._coverage_by_page.setdefault(page_id, []).append(
+                (file_offset, file_offset + size)
+            )
         self.regions.append(
             {
                 "id": self._region_id,
@@ -1095,11 +1116,6 @@ class WalParser(object):
         self._region_id += 1
 
     def _fill_unclassified_ranges(self):
-        regions_by_page = {}
-        for region in self.regions:
-            if region["kind"] == "page-header" or region["page_id"] is None:
-                continue
-            regions_by_page.setdefault(region["page_id"], []).append(region)
         for segment in self.segments:
             for page in segment["_pages"]:
                 page_start = page["file_offset"]
@@ -1118,9 +1134,11 @@ class WalParser(object):
                     continue
                 data_start = page_start + page["header_size"]
                 intervals = []
-                for region in regions_by_page.get(page["id"], []):
-                    start = max(data_start, region["file_offset"])
-                    end = min(page_end, region["file_offset"] + region["size"])
+                for covered_start, covered_end in self._coverage_by_page.get(
+                    page["id"], []
+                ):
+                    start = max(data_start, covered_start)
+                    end = min(page_end, covered_end)
                     if start < end:
                         intervals.append((start, end))
                 intervals.sort()
@@ -1168,5 +1186,5 @@ class WalParser(object):
         )
 
 
-def parse_segments(paths):
-    return WalParser(paths).parse()
+def parse_segments(paths, validate_crc=True):
+    return WalParser(paths, validate_crc=validate_crc).parse()

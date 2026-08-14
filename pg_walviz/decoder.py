@@ -52,6 +52,15 @@ def _record_type(description):
     return description.split(None, 1)[0].rstrip(",")
 
 
+def _refresh_crc_summary(snapshot):
+    snapshot["summary"]["crc_failures"] = sum(
+        1 for record in snapshot["records"] if record["crc_valid"] is False
+    )
+    snapshot["summary"]["crc_unchecked"] = sum(
+        1 for record in snapshot["records"] if record["crc_valid"] is None
+    )
+
+
 def enrich_snapshot(snapshot, executable):
     if not executable:
         snapshot["decoder"] = {
@@ -108,6 +117,11 @@ def enrich_snapshot(snapshot, executable):
         record["description"] = decoded["description"]
         record["resource_manager_length"] = decoded["record_length"]
         record["rmgr"] = decoded["rmgr"]
+        if record["crc_valid"] is None:
+            record["crc_valid"] = True
+            record["crc_source"] = "pg_waldump"
+
+    _refresh_crc_summary(snapshot)
 
     snapshot["decoder"] = {
         "available": True,

@@ -53,13 +53,22 @@ def write_segment(directory, data):
     return path
 
 
-def parse_one_record(magic, payload, page_flags=XLP_LONG_HEADER, rmid=0):
+def parse_one_record(
+    magic,
+    payload,
+    page_flags=XLP_LONG_HEADER,
+    rmid=0,
+    validate_crc=True,
+):
     with tempfile.TemporaryDirectory() as directory:
         data = bytearray(BLOCK_SIZE)
         data[:40] = page_header(BASE_LSN, page_flags, magic=magic)
         raw = record(42, payload, rmid=rmid)
         data[40 : 40 + len(raw)] = raw
-        return parse_segments([write_segment(directory, data)])
+        return parse_segments(
+            [write_segment(directory, data)],
+            validate_crc=validate_crc,
+        )
 
 
 def image_payload(image_info, compression_hole_length=None):
@@ -75,6 +84,23 @@ def image_payload(image_info, compression_hole_length=None):
 
 
 class ParserTest(unittest.TestCase):
+    def test_crc32c_standard_vector_and_chunks(self):
+        self.assertEqual(crc32c((b"123456789",)), 0xE3069283)
+        self.assertEqual(crc32c((b"1234", b"56789")), 0xE3069283)
+
+    def test_crc_validation_can_be_deferred(self):
+        snapshot = parse_one_record(
+            MAGIC,
+            bytes([BLOCK_ID_DATA_SHORT, 3]) + b"abc",
+            validate_crc=False,
+        )
+
+        parsed = snapshot["records"][0]
+        self.assertIsNone(parsed["calculated_crc"])
+        self.assertIsNone(parsed["crc_valid"])
+        self.assertIsNone(parsed["crc_source"])
+        self.assertEqual(snapshot["summary"]["crc_unchecked"], 1)
+
     def test_recognizes_every_supported_format(self):
         self.assertEqual(
             tuple(sorted(FORMAT_PROFILES)),

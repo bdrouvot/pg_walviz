@@ -91,12 +91,13 @@ Use `--pg-waldump none` when only physical decoding is required.
   pair. A record spanning several pages therefore appears on several rows with
   the same record number. The list filters by page, record number, LSN,
   resource manager, record type, description, transaction, full-page image
-  presence, and CRC status.
+  presence, and confirmed CRC failure.
 - Record-number lookup and previous/next-fragment controls select the
   corresponding page, record inspector, and physical bytes. Byte-range
   navigation likewise updates the selected page and record fragment.
-- The record inspector shows physical fragmentation, CRC values, main data,
-  relation block references, image compression, omitted holes, and flags.
+- The record inspector shows physical fragmentation, CRC values and validation
+  source, main data, relation block references, image compression, omitted
+  holes, and flags.
 - The Physical Layout and Physical Bytes views use matching colors for record
   headers, block-reference fields, full-page images, block data, main data,
   and alignment padding.
@@ -194,9 +195,15 @@ physical parser's assumptions.
 - Relation references remain numeric tablespace/database/relfilenode values.
   No catalog lookup is performed.
 - Validation covers page-header geometry, continuation lengths, fragment
-  accounting, generic record layout, and record CRC32C. It does not validate
-  the `xl_prev` chain, timeline history, `pg_control`, replay semantics, or
-  consistency between resource-manager payloads and referenced pages.
+  accounting, generic record layout, and record CRC32C as described below. It
+  does not validate the `xl_prev` chain, timeline history, `pg_control`, replay
+  semantics, or consistency between resource-manager payloads and referenced
+  pages.
+- CRC32C is not calculated natively for every record during startup. Records
+  successfully emitted by `pg_waldump` are marked as CRC-valid because
+  PostgreSQL validates them before returning them. An unmatched record remains
+  not checked until it is selected, at which point the viewer calculates its
+  CRC32C directly from its physical fragments.
 - CRC32C covers WAL record bytes, not alignment padding. A valid CRC does not
   validate padding bytes or prove that the record can be replayed.
 - Parsing stops at the first zero or invalid record length in each contiguous
@@ -221,6 +228,9 @@ physical parser's assumptions.
 - Its human-readable output is parsed with a regular expression and matched to
   native records by LSN. PostgreSQL output-format changes can cause missing or
   partial descriptions.
+- A record matched to `pg_waldump` output is also marked CRC-valid. Records
+  that `pg_waldump` does not reach or describe remain not checked until
+  selected.
 - `pg_waldump` errors do not discard successfully parsed physical metadata.
   Descriptions can therefore be only partially populated.
 - Custom resource managers may remain named by numeric ID and may not have a
