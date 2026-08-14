@@ -115,6 +115,7 @@ class ParserTest(unittest.TestCase):
         self.assertNotIn("blocks", parsed)
         self.assertEqual(parsed["block_count"], 1)
         self.assertEqual(parsed["full_page_images"], 1)
+        self.assertEqual(parsed["full_page_image_bytes"], 32)
 
     def test_recognizes_every_supported_format(self):
         self.assertEqual(

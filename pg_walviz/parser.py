@@ -351,6 +351,9 @@ class WalParser(object):
                 "record_count": len(self.records),
                 "record_bytes": sum(r["total_length"] for r in self.records),
                 "full_page_images": sum(r["full_page_images"] for r in self.records),
+                "full_page_image_bytes": sum(
+                    r["full_page_image_bytes"] for r in self.records
+                ),
                 "padding_bytes": sum(
                     r["alignment_padding"] for r in self.records
                 ),
@@ -732,6 +735,9 @@ class WalParser(object):
             "fragments": fragments,
             "block_count": len(blocks),
             "full_page_images": sum(1 for block in blocks if block["has_image"]),
+            "full_page_image_bytes": sum(
+                block["image_length"] for block in blocks if block["has_image"]
+            ),
             "main_data_length": main_length,
             "decode_error": decode_error,
             "record_type": None,

@@ -14,7 +14,8 @@ from pg_walviz.server import (
     WalvizHandler,
     WalvizServer,
     build_argument_parser,
-    build_segment_maps,
+    build_record_statistics,
+    build_spatial_heatmaps,
     parse_range,
     public_snapshot,
     record_detail,
@@ -63,6 +64,7 @@ def metadata_snapshot():
                 "description": description,
                 "block_count": full_page_images,
                 "full_page_images": full_page_images,
+                "full_page_image_bytes": 8 if full_page_images else 0,
                 "main_data_length": 0,
                 "fragments": [
                     {
@@ -83,6 +85,7 @@ def metadata_snapshot():
             "record_count": 3,
             "record_bytes": 64,
             "full_page_images": 1,
+            "full_page_image_bytes": 8,
             "padding_bytes": 0,
             "crc_failures": 1,
             "crc_unchecked": 1,
@@ -255,13 +258,124 @@ class RangeTest(unittest.TestCase):
 
     def test_public_snapshot_defers_record_metadata(self):
         snapshot = metadata_snapshot()
-        maps = build_segment_maps(snapshot, bin_count=4)
-        public = public_snapshot(snapshot, maps)
+        heatmaps = build_spatial_heatmaps(snapshot, max_bins=2)
+        statistics = build_record_statistics(snapshot)
+        public = public_snapshot(snapshot, heatmaps, statistics)
 
-        self.assertEqual(public["schema_version"], 2)
+        self.assertEqual(public["schema_version"], 5)
         self.assertNotIn("records", public)
         self.assertEqual(public["resource_managers"], ["Heap", "XLOG"])
-        self.assertEqual(public["segments"][0]["map_bins"], [0, 10, 10, -1])
+        self.assertEqual(public["segments"][0]["heatmap"], heatmaps[0])
+        self.assertEqual(
+            public["segments"][0]["statistics"],
+            statistics["segments"][0],
+        )
+        self.assertEqual(public["statistics"], statistics["all"])
+
+    def test_record_statistics_separate_fpi_bytes(self):
+        statistics = build_record_statistics(metadata_snapshot())
+
+        self.assertEqual(statistics["all"]["record_count"], 3)
+        self.assertEqual(statistics["all"]["record_bytes"], 56)
+        self.assertEqual(statistics["all"]["fpi_bytes"], 8)
+        self.assertEqual(statistics["all"]["combined_bytes"], 64)
+        rows = {row["rmgr"]: row for row in statistics["all"]["rows"]}
+        self.assertEqual(rows["XLOG"]["combined_bytes"], 20)
+        self.assertEqual(rows["Heap"]["record_count"], 2)
+        self.assertEqual(rows["Heap"]["record_bytes"], 36)
+        self.assertEqual(rows["Heap"]["fpi_bytes"], 8)
+        self.assertEqual(rows["Heap"]["combined_bytes"], 44)
+
+    def test_record_statistics_attribute_records_to_start_segment(self):
+        snapshot = metadata_snapshot()
+        snapshot["segments"].append(
+            dict(
+                snapshot["segments"][0],
+                id=1,
+                name="000000010000000000000002",
+                path="/tmp/000000010000000000000002",
+            )
+        )
+        crossing = snapshot["records"][1]
+        crossing["fragments"] = [
+            dict(crossing["fragments"][0], size=12),
+            {
+                "segment_id": 1,
+                "page_id": 2,
+                "file_offset": 0,
+                "size": 12,
+            },
+        ]
+        second_segment_record = snapshot["records"][2]
+        second_segment_record["segment_id"] = 1
+        second_segment_record["fragments"][0]["segment_id"] = 1
+
+        statistics = build_record_statistics(snapshot)
+
+        self.assertEqual(statistics["all"]["record_count"], 3)
+        self.assertEqual(statistics["segments"][0]["record_count"], 2)
+        self.assertEqual(statistics["segments"][0]["combined_bytes"], 44)
+        self.assertEqual(statistics["segments"][1]["record_count"], 1)
+        self.assertEqual(statistics["segments"][1]["combined_bytes"], 20)
+
+    def test_spatial_heatmap_aggregates_page_aligned_bins(self):
+        heatmap = build_spatial_heatmaps(
+            metadata_snapshot(), max_bins=2
+        )[0]
+
+        self.assertEqual(heatmap["bin_count"], 2)
+        self.assertEqual(heatmap["pages_per_bin"], 1)
+        self.assertEqual(heatmap["bin_size"], 128)
+        self.assertEqual(heatmap["page_start"], 0)
+        self.assertEqual(heatmap["page_end"], 1)
+        self.assertEqual(heatmap["file_offset"], 0)
+        self.assertEqual(heatmap["size"], 256)
+        rows = {row["rmgr"]: row for row in heatmap["rows"]}
+        self.assertEqual(rows["XLOG"]["bytes"], [20, 0])
+        self.assertEqual(rows["XLOG"]["records"], [1, 0])
+        self.assertEqual(rows["XLOG"]["first_offsets"], [40, -1])
+        self.assertEqual(rows["Heap"]["bytes"], [24, 20])
+        self.assertEqual(rows["Heap"]["records"], [1, 1])
+        self.assertEqual(rows["Heap"]["first_offsets"], [80, 160])
+
+    def test_spatial_heatmap_splits_fragments_at_bin_boundaries(self):
+        snapshot = metadata_snapshot()
+        record = snapshot["records"][0]
+        record["file_offset"] = 120
+        record["total_length"] = 20
+        record["fragments"] = [
+            {
+                "segment_id": 0,
+                "page_id": 0,
+                "file_offset": 120,
+                "size": 20,
+            }
+        ]
+        snapshot["records"] = [record]
+
+        row = build_spatial_heatmaps(snapshot, max_bins=2)[0]["rows"][0]
+
+        self.assertEqual(row["bytes"], [8, 12])
+        self.assertEqual(row["records"], [1, 1])
+        self.assertEqual(row["first_offsets"], [120, 128])
+
+    def test_spatial_heatmap_rebins_page_range(self):
+        heatmap = metadata_server().spatial_heatmap(0, 1, 1)
+
+        self.assertEqual(heatmap["page_start"], 1)
+        self.assertEqual(heatmap["page_end"], 1)
+        self.assertEqual(heatmap["page_count"], 1)
+        self.assertEqual(heatmap["file_offset"], 128)
+        self.assertEqual(heatmap["size"], 128)
+        self.assertEqual(heatmap["bin_count"], 1)
+        self.assertEqual(len(heatmap["rows"]), 1)
+        self.assertEqual(heatmap["rows"][0]["rmgr"], "Heap")
+        self.assertEqual(heatmap["rows"][0]["bytes"], [20])
+        self.assertEqual(heatmap["rows"][0]["records"], [1])
+        self.assertEqual(heatmap["rows"][0]["first_offsets"], [160])
+
+        with self.assertRaises(IndexError):
+            metadata_server().spatial_heatmap(0, 1, 2)
 
     def test_fragment_queries_are_scoped_filtered_and_paginated(self):
         server = metadata_server()
@@ -271,6 +385,20 @@ class RangeTest(unittest.TestCase):
             [item["record"]["id"] for item in page["items"]],
             [0, 1],
         )
+
+        page_range = server.query_fragments(
+            0, page_start=0, page_end=1, offset=1, limit=1
+        )
+        self.assertEqual(page_range["total"], 3)
+        self.assertEqual(page_range["items"][0]["record"]["id"], 1)
+        second_page = server.query_fragments(0, page_start=1, page_end=1)
+        self.assertEqual(second_page["total"], 1)
+        self.assertEqual(second_page["items"][0]["record"]["id"], 2)
+        range_heap = server.query_fragments(
+            0, page_start=0, page_end=0, rmgr="Heap"
+        )
+        self.assertEqual(range_heap["total"], 1)
+        self.assertEqual(range_heap["items"][0]["record"]["id"], 1)
 
         window = server.query_fragments(0, offset=1, limit=1)
         self.assertEqual(window["total"], 3)
@@ -284,6 +412,15 @@ class RangeTest(unittest.TestCase):
         self.assertEqual(fpi["items"][0]["record"]["id"], 1)
         crc = server.query_fragments(0, crc_failure=True)
         self.assertEqual(crc["items"][0]["record"]["id"], 1)
+
+        with self.assertRaises(ValueError):
+            server.query_fragments(0, page_start=0)
+        with self.assertRaises(ValueError):
+            server.query_fragments(
+                0, page_index=0, page_start=0, page_end=1
+            )
+        with self.assertRaises(IndexError):
+            server.query_fragments(0, page_start=1, page_end=2)
 
     def test_record_at_offset_supports_page_fallback(self):
         server = metadata_server()

@@ -27,7 +27,7 @@ from .parser import (
 
 
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
-MAP_BINS = 4096
+HEATMAP_MAX_BINS = 256
 DEFAULT_FRAGMENT_LIMIT = 200
 MAX_FRAGMENT_LIMIT = 1000
 
@@ -95,43 +95,181 @@ def compact_record(record):
     }
 
 
-def build_segment_maps(snapshot, bin_count=MAP_BINS):
-    maps = {
-        segment["id"]: [-1] * bin_count for segment in snapshot["segments"]
+def _new_spatial_heatmap(segment, page_start, page_end, max_bins):
+    if max_bins < 1:
+        raise ValueError("heatmap bin count must be positive")
+    if (
+        page_start < 0
+        or page_end < page_start
+        or page_end >= segment["page_count"]
+    ):
+        raise IndexError("unknown page range")
+
+    page_count = page_end - page_start + 1
+    pages_per_bin = max(1, (page_count + max_bins - 1) // max_bins)
+    bin_count = (page_count + pages_per_bin - 1) // pages_per_bin
+    file_offset = page_start * segment["block_size"]
+    end = min(segment["size"], (page_end + 1) * segment["block_size"])
+    return {
+        "page_start": page_start,
+        "page_end": page_end,
+        "page_count": page_count,
+        "file_offset": file_offset,
+        "size": max(0, end - file_offset),
+        "bin_count": bin_count,
+        "pages_per_bin": pages_per_bin,
+        "bin_size": pages_per_bin * segment["block_size"],
+        "_rows": {},
     }
+
+
+def _add_record_to_spatial_heatmap(heatmap, segment, record):
+    view_start = heatmap["file_offset"]
+    view_end = view_start + heatmap["size"]
+    touched = set()
+    for fragment in record["fragments"]:
+        if fragment["segment_id"] != segment["id"]:
+            continue
+        start = max(view_start, fragment["file_offset"])
+        end = min(
+            view_end,
+            segment["size"],
+            fragment["file_offset"] + fragment["size"],
+        )
+        if start >= end:
+            continue
+        row = heatmap["_rows"].setdefault(
+            record["rmid"],
+            {
+                "rmid": record["rmid"],
+                "rmgr": record["rmgr"],
+                "total_bytes": 0,
+                "bytes": [0] * heatmap["bin_count"],
+                "records": [0] * heatmap["bin_count"],
+                "first_offsets": [-1] * heatmap["bin_count"],
+            },
+        )
+        first_bin = min(
+            heatmap["bin_count"] - 1,
+            (start - view_start) // heatmap["bin_size"],
+        )
+        last_bin = min(
+            heatmap["bin_count"] - 1,
+            (max(start, end - 1) - view_start) // heatmap["bin_size"],
+        )
+        for bin_index in range(first_bin, last_bin + 1):
+            bin_start = view_start + bin_index * heatmap["bin_size"]
+            bin_end = min(view_end, bin_start + heatmap["bin_size"])
+            overlap_start = max(start, bin_start)
+            overlap = max(0, min(end, bin_end) - overlap_start)
+            if not overlap:
+                continue
+            row["bytes"][bin_index] += overlap
+            row["total_bytes"] += overlap
+            if (
+                row["first_offsets"][bin_index] < 0
+                or overlap_start < row["first_offsets"][bin_index]
+            ):
+                row["first_offsets"][bin_index] = overlap_start
+            touched.add(bin_index)
+
+    if touched:
+        row = heatmap["_rows"][record["rmid"]]
+        for bin_index in touched:
+            row["records"][bin_index] += 1
+
+
+def _finish_spatial_heatmap(heatmap):
+    rows = list(heatmap.pop("_rows").values())
+    rows.sort(key=lambda row: (-row["total_bytes"], row["rmgr"].lower()))
+    heatmap["rows"] = rows
+    return heatmap
+
+
+def build_spatial_heatmaps(snapshot, max_bins=HEATMAP_MAX_BINS):
     segments = {segment["id"]: segment for segment in snapshot["segments"]}
+    heatmaps = {
+        segment["id"]: _new_spatial_heatmap(
+            segment,
+            0,
+            segment["page_count"] - 1,
+            max_bins,
+        )
+        for segment in snapshot["segments"]
+    }
+
     for record in snapshot["records"]:
-        for fragment in record["fragments"]:
-            segment = segments[fragment["segment_id"]]
-            bins = maps[fragment["segment_id"]]
-            start = min(
-                bin_count - 1,
-                fragment["file_offset"] * bin_count // segment["size"],
+        segment_ids = {
+            fragment["segment_id"] for fragment in record["fragments"]
+        }
+        for segment_id in segment_ids:
+            _add_record_to_spatial_heatmap(
+                heatmaps[segment_id],
+                segments[segment_id],
+                record,
             )
-            fragment_end = fragment["file_offset"] + fragment["size"]
-            end = min(
-                bin_count,
-                max(
-                    start + 1,
-                    (
-                        fragment_end * bin_count
-                        + segment["size"]
-                        - 1
-                    )
-                    // segment["size"],
-                ),
-            )
-            for index in range(start, end):
-                bins[index] = record["rmid"]
-    return maps
+
+    for segment_id, heatmap in heatmaps.items():
+        heatmaps[segment_id] = _finish_spatial_heatmap(heatmap)
+    return heatmaps
 
 
-def public_snapshot(snapshot, segment_maps=None):
-    segment_maps = segment_maps or build_segment_maps(snapshot)
+def build_record_statistics(snapshot):
+    segment_rows = {
+        segment["id"]: {} for segment in snapshot["segments"]
+    }
+    all_rows = {}
+
+    for record in snapshot["records"]:
+        fpi_bytes = record.get("full_page_image_bytes", 0)
+        record_bytes = max(0, record["total_length"] - fpi_bytes)
+        for rows in (segment_rows[record["segment_id"]], all_rows):
+            row = rows.setdefault(
+                record["rmid"],
+                {
+                    "rmid": record["rmid"],
+                    "rmgr": record["rmgr"],
+                    "record_count": 0,
+                    "record_bytes": 0,
+                    "fpi_bytes": 0,
+                    "combined_bytes": 0,
+                },
+            )
+            row["record_count"] += 1
+            row["record_bytes"] += record_bytes
+            row["fpi_bytes"] += fpi_bytes
+            row["combined_bytes"] += record["total_length"]
+
+    def finalize(rows):
+        result = list(rows.values())
+        result.sort(
+            key=lambda row: (-row["combined_bytes"], row["rmgr"].lower())
+        )
+        return {
+            "record_count": sum(row["record_count"] for row in result),
+            "record_bytes": sum(row["record_bytes"] for row in result),
+            "fpi_bytes": sum(row["fpi_bytes"] for row in result),
+            "combined_bytes": sum(row["combined_bytes"] for row in result),
+            "rows": result,
+        }
+
+    return {
+        "all": finalize(all_rows),
+        "segments": {
+            segment_id: finalize(rows)
+            for segment_id, rows in segment_rows.items()
+        },
+    }
+
+
+def public_snapshot(snapshot, heatmaps=None, statistics=None):
+    heatmaps = heatmaps or build_spatial_heatmaps(snapshot)
+    statistics = statistics or build_record_statistics(snapshot)
     segments = []
     for segment in snapshot["segments"]:
         item = dict(segment)
-        item["map_bins"] = segment_maps[segment["id"]]
+        item["heatmap"] = heatmaps[segment["id"]]
+        item["statistics"] = statistics["segments"][segment["id"]]
         segments.append(item)
     compact_kinds = {
         "continuation",
@@ -153,7 +291,7 @@ def public_snapshot(snapshot, segment_maps=None):
         if region["kind"] in compact_kinds
     ]
     return {
-        "schema_version": 2,
+        "schema_version": 5,
         "created_at": snapshot["created_at"],
         "summary": snapshot["summary"],
         "segments": segments,
@@ -161,6 +299,7 @@ def public_snapshot(snapshot, segment_maps=None):
         "regions": regions,
         "diagnostics": snapshot["diagnostics"],
         "decoder": snapshot["decoder"],
+        "statistics": statistics["all"],
         "resource_managers": sorted(
             {record["rmgr"] for record in snapshot["records"]}
         ),
@@ -240,9 +379,10 @@ class WalvizServer(ThreadingHTTPServer):
                 reference = (record["id"], fragment_index)
                 self.segment_fragment_refs[fragment["segment_id"]].extend(reference)
                 self.page_fragment_refs[fragment["page_id"]].extend(reference)
-        segment_maps = build_segment_maps(snapshot)
+        heatmaps = build_spatial_heatmaps(snapshot)
+        statistics = build_record_statistics(snapshot)
         self.snapshot_bytes = json.dumps(
-            public_snapshot(snapshot, segment_maps),
+            public_snapshot(snapshot, heatmaps, statistics),
             separators=(",", ":"),
             sort_keys=False,
         ).encode("utf-8")
@@ -283,10 +423,38 @@ class WalvizServer(ThreadingHTTPServer):
         ).lower()
         return search in text
 
+    def spatial_heatmap(self, segment_id, page_start, page_end):
+        segment = self.segments.get(segment_id)
+        if segment is None:
+            raise KeyError("unknown segment")
+        heatmap = _new_spatial_heatmap(
+            segment,
+            page_start,
+            page_end,
+            HEATMAP_MAX_BINS,
+        )
+        seen_records = set()
+        pages = self.pages_by_segment[segment_id]
+        for page in pages[page_start:page_end + 1]:
+            references = self.page_fragment_refs[page["id"]]
+            for index in range(0, len(references), 2):
+                record_id = references[index]
+                if record_id in seen_records:
+                    continue
+                seen_records.add(record_id)
+                _add_record_to_spatial_heatmap(
+                    heatmap,
+                    segment,
+                    self.snapshot["records"][record_id],
+                )
+        return _finish_spatial_heatmap(heatmap)
+
     def query_fragments(
         self,
         segment_id,
         page_index=None,
+        page_start=None,
+        page_end=None,
         offset=0,
         limit=DEFAULT_FRAGMENT_LIMIT,
         search="",
@@ -296,41 +464,73 @@ class WalvizServer(ThreadingHTTPServer):
     ):
         if segment_id not in self.segments:
             raise KeyError("unknown segment")
-        if page_index is None:
-            references = self.segment_fragment_refs[segment_id]
-        else:
-            pages = self.pages_by_segment[segment_id]
+        if (page_start is None) != (page_end is None):
+            raise ValueError("page range requires both endpoints")
+        if page_index is not None and page_start is not None:
+            raise ValueError("page and page range are mutually exclusive")
+
+        pages = self.pages_by_segment[segment_id]
+        if page_start is not None:
+            if (
+                page_start < 0
+                or page_end < page_start
+                or page_end >= len(pages)
+            ):
+                raise IndexError("unknown page range")
+            reference_groups = [
+                self.page_fragment_refs[page["id"]]
+                for page in pages[page_start:page_end + 1]
+            ]
+        elif page_index is not None:
             if page_index < 0 or page_index >= len(pages):
                 raise IndexError("unknown page")
-            references = self.page_fragment_refs[pages[page_index]["id"]]
+            reference_groups = (
+                self.page_fragment_refs[pages[page_index]["id"]],
+            )
+        else:
+            reference_groups = (self.segment_fragment_refs[segment_id],)
+
         if not any((search, rmgr, fpi, crc_failure)):
-            total = len(references) // 2
+            total = sum(len(references) // 2 for references in reference_groups)
             matched = []
-            end = min(total, offset + limit)
-            for item_index in range(min(offset, total), end):
-                reference_index = item_index * 2
-                matched.append(
-                    self._fragment_item(
-                        references[reference_index],
-                        references[reference_index + 1],
+            skip = min(offset, total)
+            remaining = limit
+            for references in reference_groups:
+                group_count = len(references) // 2
+                if skip >= group_count:
+                    skip -= group_count
+                    continue
+                end = min(group_count, skip + remaining)
+                for item_index in range(skip, end):
+                    reference_index = item_index * 2
+                    matched.append(
+                        self._fragment_item(
+                            references[reference_index],
+                            references[reference_index + 1],
+                        )
                     )
-                )
+                remaining -= end - skip
+                skip = 0
+                if not remaining:
+                    break
             return {"total": total, "offset": offset, "items": matched}
+
         matched = []
         total = 0
-        for index in range(0, len(references), 2):
-            record_id = references[index]
-            fragment_index = references[index + 1]
-            record = self.snapshot["records"][record_id]
-            fragment = record["fragments"][fragment_index]
-            page = self.pages_by_id[fragment["page_id"]]
-            if not self._matches(
-                record, page, search, rmgr, fpi, crc_failure
-            ):
-                continue
-            if offset <= total < offset + limit:
-                matched.append(self._fragment_item(record_id, fragment_index))
-            total += 1
+        for references in reference_groups:
+            for index in range(0, len(references), 2):
+                record_id = references[index]
+                fragment_index = references[index + 1]
+                record = self.snapshot["records"][record_id]
+                fragment = record["fragments"][fragment_index]
+                page = self.pages_by_id[fragment["page_id"]]
+                if not self._matches(
+                    record, page, search, rmgr, fpi, crc_failure
+                ):
+                    continue
+                if offset <= total < offset + limit:
+                    matched.append(self._fragment_item(record_id, fragment_index))
+                total += 1
         return {"total": total, "offset": offset, "items": matched}
 
     def record_at(self, segment_id, file_offset, fallback=False):
@@ -404,8 +604,26 @@ class WalvizHandler(BaseHTTPRequestHandler):
             try:
                 parts = path.strip("/").split("/")
                 segment_id = int(parts[2])
+                if len(parts) == 4 and parts[3] == "heatmap":
+                    page_start = self._query_int(query, "page_start")
+                    page_end = self._query_int(query, "page_end")
+                    if page_start is None or page_end is None:
+                        raise ValueError("missing page range")
+                    result = self.server.spatial_heatmap(
+                        segment_id,
+                        page_start,
+                        page_end,
+                    )
+                    data = json.dumps(
+                        result, separators=(",", ":")
+                    ).encode("utf-8")
+                    return self._send_bytes(
+                        data, "application/json", head_only
+                    )
                 if len(parts) == 4 and parts[3] == "fragments":
                     page = self._query_int(query, "page")
+                    page_start = self._query_int(query, "page_start")
+                    page_end = self._query_int(query, "page_end")
                     offset = self._query_int(query, "offset", 0)
                     limit = self._query_int(
                         query, "limit", DEFAULT_FRAGMENT_LIMIT
@@ -415,6 +633,8 @@ class WalvizHandler(BaseHTTPRequestHandler):
                     result = self.server.query_fragments(
                         segment_id,
                         page_index=page,
+                        page_start=page_start,
+                        page_end=page_end,
                         offset=offset,
                         limit=limit,
                         search=self._query_text(query, "search").lower(),

@@ -3,7 +3,10 @@
 const ROW_HEIGHT = 34;
 const FRAGMENT_WINDOW = 200;
 const HEX_LENGTH = 256;
+const HEATMAP_ROW_HEIGHT = 18;
+const DEFAULT_OVERVIEW_PANE_HEIGHT = 155;
 const DEFAULT_HEX_PANE_HEIGHT = 260;
+const OVERVIEW_PANE_STORAGE_KEY = "pg_walviz.overviewPaneHeight";
 const HEX_PANE_STORAGE_KEY = "pg_walviz.hexPaneHeight";
 const DEFAULT_SIDE_PANE_WIDTHS = { left: 258, right: 340 };
 const SIDE_PANE_STORAGE_KEYS = {
@@ -29,15 +32,30 @@ const state = {
   selectedRecord: null,
   selectedFragment: null,
   selectedPage: null,
+  selectedPageRange: null,
+  pageRangeDraft: null,
+  visibleHeatmap: null,
+  zoomStack: [],
+  zoomRequest: 0,
   selectedDetail: null,
   detailRequest: 0,
   hexRequest: 0,
   hexOffset: 0,
+  overviewMode: "heatmap",
+  summaryScope: "segment",
 };
+let heatmapDrag = null;
 
 const rmgrColors = [
   "#117565", "#b14d4d", "#3977a8", "#9b6b20", "#6655a5", "#3d8b48",
   "#b65a8b", "#54717c", "#9b4d2f", "#287f91", "#746a2f", "#7b4a78",
+];
+const heatmapColors = [
+  [255, 255, 178],
+  [254, 204, 92],
+  [253, 141, 60],
+  [240, 59, 32],
+  [189, 0, 38],
 ];
 
 const layoutColors = {
@@ -92,9 +110,18 @@ function addDetail(list, label, value) {
 
 function renderHeader() {
   const summary = state.snapshot.summary;
+  const maximumRecordId = Math.max(0, summary.record_count - 1);
+  const recordNumberWidth = Math.max(
+    58,
+    `#${maximumRecordId}`.length * 8 + 12
+  );
+  $(".explorer").style.setProperty(
+    "--record-number-width",
+    `${recordNumberWidth}px`
+  );
   const values = [
     [formatNumber(summary.record_count), "records"],
-    [formatBytes(summary.record_bytes), "record bytes"],
+    [formatBytes(summary.record_bytes), "combined bytes"],
     [formatNumber(summary.full_page_images), "FPIs"],
   ];
   const container = $("#global-summary");
@@ -123,11 +150,7 @@ function renderSegmentDetails() {
   $("#segment-name").textContent = segment.name;
   $("#segment-range").textContent =
     `${segment.base_lsn} to ${formatLsn(parseLsn(segment.base_lsn) + BigInt(segment.size))}`;
-  $("#scale-start").textContent = segment.base_lsn;
-  $("#scale-middle").textContent =
-    formatLsn(parseLsn(segment.base_lsn) + BigInt(Math.floor(segment.size / 2)));
-  $("#scale-end").textContent =
-    formatLsn(parseLsn(segment.base_lsn) + BigInt(segment.size));
+  renderHeatmapScale();
 
   const list = $("#segment-details");
   list.replaceChildren();
@@ -154,6 +177,39 @@ function formatLsn(value) {
   const high = lsn >> 32n;
   const low = lsn & 0xFFFFFFFFn;
   return `${high.toString(16).toUpperCase()}/${low.toString(16).toUpperCase().padStart(8, "0")}`;
+}
+
+function currentHeatmap() {
+  return state.visibleHeatmap || state.selectedSegment?.heatmap || null;
+}
+
+function heatmapIsFullSegment() {
+  const heatmap = currentHeatmap();
+  return Boolean(
+    heatmap
+    && heatmap.page_start === 0
+    && heatmap.page_end === state.selectedSegment.page_count - 1
+  );
+}
+
+function renderHeatmapScale() {
+  const heatmap = currentHeatmap();
+  if (!heatmap || !state.selectedSegment) return;
+  const base = parseLsn(state.selectedSegment.base_lsn);
+  const start = heatmap.file_offset;
+  const end = start + heatmap.size;
+  $("#scale-start").textContent = formatLsn(base + BigInt(start));
+  $("#scale-middle").textContent =
+    formatLsn(base + BigInt(start + Math.floor(heatmap.size / 2)));
+  $("#scale-end").textContent = formatLsn(base + BigInt(end));
+}
+
+function updateZoomControls() {
+  const zoomed = !heatmapIsFullSegment();
+  $("#zoom-actions").hidden =
+    !zoomed || state.overviewMode !== "heatmap";
+  $("#zoom-out").disabled = !state.zoomStack.length;
+  $("#zoom-reset").disabled = !zoomed;
 }
 
 function fragmentMatchesFilters(item, filters) {
@@ -202,13 +258,20 @@ function normalizeFragmentItem(item, listIndex) {
   };
 }
 
+function usesRemoteFragmentWindow() {
+  return Boolean(state.selectedPageRange || !state.selectedPage);
+}
+
 function fragmentQuery(offset, limit, includePage = true) {
   const filters = currentFilters();
   const query = new URLSearchParams({
     offset: String(offset),
     limit: String(limit),
   });
-  if (includePage && state.selectedPage) {
+  if (state.selectedPageRange) {
+    query.set("page_start", String(state.selectedPageRange.start));
+    query.set("page_end", String(state.selectedPageRange.end));
+  } else if (includePage && state.selectedPage) {
     query.set("page", String(state.selectedPage.index));
   }
   if (filters.search) query.set("search", filters.search);
@@ -226,15 +289,23 @@ async function fetchFragmentWindow(offset, resetScroll = false) {
   );
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const result = await response.json();
-  if (request !== state.fragmentRequest || state.selectedPage) return;
+  if (request !== state.fragmentRequest || !usesRemoteFragmentWindow()) return;
   state.fragmentTotal = result.total;
   state.fragmentOffset = result.offset;
   state.filteredFragments = result.items.map(
     (item, index) => normalizeFragmentItem(item, result.offset + index)
   );
   state.matchedFragments = state.filteredFragments;
-  $("#record-count").textContent =
-    `${formatNumber(result.total)} matching fragments`;
+  if (state.selectedPageRange) {
+    $("#record-count").textContent = `${
+      formatNumber(result.total)
+    } matching fragments on pages ${state.selectedPageRange.start}-${
+      state.selectedPageRange.end
+    }`;
+  } else {
+    $("#record-count").textContent =
+      `${formatNumber(result.total)} matching fragments`;
+  }
   $("#record-spacer").style.height = `${result.total * ROW_HEIGHT}px`;
   if (resetScroll) $("#record-viewport").scrollTop = 0;
   renderVirtualRows();
@@ -288,7 +359,16 @@ async function navigateFragment(direction) {
   let target = state.filteredFragments.find(
     (item) => item.listIndex === targetIndex
   );
-  if (!target && !state.selectedPage) {
+  if (!target && state.selectedPageRange) {
+    const offset = Math.min(
+      Math.max(0, targetIndex - Math.floor(FRAGMENT_WINDOW / 2)),
+      Math.max(0, state.fragmentTotal - FRAGMENT_WINDOW)
+    );
+    await fetchFragmentWindow(offset);
+    target = state.filteredFragments.find(
+      (item) => item.listIndex === targetIndex
+    );
+  } else if (!target && usesRemoteFragmentWindow()) {
     const response = await fetch(
       fragmentQuery(targetIndex, 1, false),
       { cache: "no-store" }
@@ -307,6 +387,12 @@ async function navigateFragment(direction) {
 }
 
 async function applyFilters(resetScroll = true) {
+  if (state.selectedPageRange) {
+    $("#clear-page-filter").hidden = false;
+    await fetchFragmentWindow(0, resetScroll);
+    updateOverviewStatus();
+    return;
+  }
   if (!state.selectedPage) {
     state.segmentFragments = [];
     $("#clear-page-filter").hidden = true;
@@ -385,7 +471,7 @@ function renderVirtualRows() {
 }
 
 function handleRecordScroll() {
-  if (state.selectedPage || !state.fragmentTotal) {
+  if (!usesRemoteFragmentWindow() || !state.fragmentTotal) {
     window.clearTimeout(state.scrollTimer);
     renderVirtualRows();
     return;
@@ -401,7 +487,7 @@ function handleRecordScroll() {
     );
     window.clearTimeout(state.scrollTimer);
     state.scrollTimer = window.setTimeout(() => {
-      if (state.selectedPage) return;
+      if (!usesRemoteFragmentWindow()) return;
       fetchFragmentWindow(offset).catch(reportFragmentError);
     }, 80);
   } else {
@@ -421,83 +507,616 @@ function resizeCanvas(canvas) {
   return { context, width, height };
 }
 
-function drawSegmentMap() {
-  const canvas = $("#segment-map");
-  const { context, width, height } = resizeCanvas(canvas);
-  const segment = state.selectedSegment;
-  context.clearRect(0, 0, width, height);
-  context.fillStyle = "#e8ebe9";
-  context.fillRect(0, 0, width, height);
+function renderHeatmapLabels(rows) {
+  const labels = $("#heatmap-labels");
+  labels.replaceChildren();
+  const selectedManager = $("#rmgr-filter").value;
+  if (!rows.length) {
+    labels.append(element("div", "heatmap-label muted", "No records"));
+    return;
+  }
+  rows.forEach((row) => {
+    const label = element("div", "heatmap-label");
+    if (selectedManager === row.rmgr) label.classList.add("filtered");
+    label.append(element("span", "", row.rmgr));
+    label.title = `${row.rmgr} | ${formatBytes(row.total_bytes)}`;
+    labels.append(label);
+  });
+}
 
-  const bins = segment.map_bins;
-  let runStart = 0;
-  for (let index = 1; index <= bins.length; index += 1) {
-    if (index < bins.length && bins[index] === bins[runStart]) continue;
-    const rmid = bins[runStart];
-    if (rmid >= 0) {
-      const x = runStart / bins.length * width;
-      const span = Math.max(1, (index - runStart) / bins.length * width);
-      context.fillStyle = rmgrColors[rmid % rmgrColors.length];
-      context.fillRect(x, 0, span, height - 14);
-    }
-    runStart = index;
+function heatmapDensityColor(density) {
+  const scaled = Math.sqrt(Math.max(0, Math.min(1, density)))
+    * (heatmapColors.length - 1);
+  const index = Math.min(heatmapColors.length - 2, Math.floor(scaled));
+  const amount = scaled - index;
+  const color = heatmapColors[index].map(
+    (channel, channelIndex) => Math.round(
+      channel + (heatmapColors[index + 1][channelIndex] - channel) * amount
+    )
+  );
+  return `rgb(${color.join(" ")})`;
+}
+
+function activePageRange() {
+  return state.pageRangeDraft;
+}
+
+function drawPageRange(context, width, height) {
+  const range = activePageRange();
+  const heatmap = currentHeatmap();
+  if (!range || !heatmap?.page_count) return;
+  const x = (range.start - heatmap.page_start) / heatmap.page_count * width;
+  const end = (range.end + 1 - heatmap.page_start)
+    / heatmap.page_count * width;
+  const span = Math.max(2, end - x);
+  context.fillStyle = "rgba(17, 117, 101, 0.20)";
+  context.fillRect(x, 0, span, height);
+  context.strokeStyle = "#0b4f44";
+  context.lineWidth = 2;
+  context.strokeRect(x + 1, 1, Math.max(1, span - 2), Math.max(1, height - 2));
+}
+
+function drawHeatmap() {
+  const segment = state.selectedSegment;
+  const heatmap = currentHeatmap();
+  const rows = heatmap.rows || [];
+  const canvas = $("#heatmap-canvas");
+  const chartHeight = Math.max(HEATMAP_ROW_HEIGHT, rows.length * HEATMAP_ROW_HEIGHT);
+  canvas.style.height = `${chartHeight}px`;
+  renderHeatmapLabels(rows);
+  const { context, width, height } = resizeCanvas(canvas);
+  context.clearRect(0, 0, width, height);
+  context.fillStyle = "#f0f3f1";
+  context.fillRect(0, 0, width, height);
+  drawSegmentStatusStrip();
+  if (!rows.length || !heatmap.bin_count) {
+    drawPageRange(context, width, height);
+    return;
   }
 
-  const special = state.snapshot.regions.filter((region) => region.segment_id === segment.id);
-  const regionColors = {
+  rows.forEach((row, rowIndex) => {
+    const y = rowIndex * HEATMAP_ROW_HEIGHT;
+    row.bytes.forEach((byteCount, binIndex) => {
+      if (!byteCount) return;
+      const binStart = heatmap.file_offset + binIndex * heatmap.bin_size;
+      const capacity = Math.max(
+        1,
+        Math.min(
+          heatmap.bin_size,
+          heatmap.file_offset + heatmap.size - binStart
+        )
+      );
+      const density = Math.min(1, byteCount / capacity);
+      const x = binIndex / heatmap.bin_count * width;
+      const end = (binIndex + 1) / heatmap.bin_count * width;
+      context.fillStyle = heatmapDensityColor(density);
+      context.fillRect(x, y, Math.max(1, end - x), HEATMAP_ROW_HEIGHT - 1);
+    });
+  });
+
+  context.strokeStyle = "rgb(63 74 69 / 14%)";
+  context.lineWidth = 1;
+  for (let rowIndex = 1; rowIndex < rows.length; rowIndex += 1) {
+    const y = rowIndex * HEATMAP_ROW_HEIGHT + 0.5;
+    context.beginPath();
+    context.moveTo(0, y);
+    context.lineTo(width, y);
+    context.stroke();
+  }
+  const columnStep = Math.max(1, Math.ceil(heatmap.bin_count / 16));
+  for (let binIndex = columnStep; binIndex < heatmap.bin_count; binIndex += columnStep) {
+    const x = binIndex / heatmap.bin_count * width + 0.5;
+    context.beginPath();
+    context.moveTo(x, 0);
+    context.lineTo(x, height);
+    context.stroke();
+  }
+
+  drawPageRange(context, width, height);
+
+  if (
+    state.selectedPage
+    && state.selectedPage.index >= heatmap.page_start
+    && state.selectedPage.index <= heatmap.page_end
+  ) {
+    const binIndex = Math.min(
+      heatmap.bin_count - 1,
+      Math.floor(
+        (state.selectedPage.file_offset - heatmap.file_offset)
+        / heatmap.bin_size
+      )
+    );
+    const x = binIndex / heatmap.bin_count * width;
+    const end = (binIndex + 1) / heatmap.bin_count * width;
+    context.strokeStyle = "#101713";
+    context.lineWidth = 1;
+    context.strokeRect(x + 0.5, 0.5, Math.max(1, end - x - 1), height - 1);
+  }
+
+  if (
+    state.hexOffset >= heatmap.file_offset
+    && state.hexOffset < heatmap.file_offset + heatmap.size
+  ) {
+    const cursor = Math.min(
+      width - 0.5,
+      (state.hexOffset - heatmap.file_offset) / heatmap.size * width
+    );
+    context.beginPath();
+    context.moveTo(cursor, 0);
+    context.lineTo(cursor, height);
+    context.strokeStyle = "#ffffff";
+    context.lineWidth = 3;
+    context.stroke();
+    context.beginPath();
+    context.moveTo(cursor, 0);
+    context.lineTo(cursor, height);
+    context.strokeStyle = "#101713";
+    context.lineWidth = 1;
+    context.stroke();
+  }
+}
+
+function drawSegmentStatusStrip() {
+  const canvas = $("#segment-status-strip");
+  const { context, width, height } = resizeCanvas(canvas);
+  const segment = state.selectedSegment;
+  const heatmap = currentHeatmap();
+  const viewStart = heatmap.file_offset;
+  const viewEnd = viewStart + heatmap.size;
+  context.clearRect(0, 0, width, height);
+  context.fillStyle = "#d7e7e2";
+  context.fillRect(0, 0, width, height);
+  const colors = {
     "continuation": "#725ca8",
     "zero-fill": "#dce1de",
     "unparsed": "#b53a3a",
   };
-  special.forEach((region) => {
-    const x = region.file_offset / segment.size * width;
-    const span = Math.max(1, region.size / segment.size * width);
-    context.fillStyle = regionColors[region.kind];
-    context.fillRect(x, 0, span, height - 14);
+  state.segmentRegions.forEach((region) => {
+    const start = Math.max(viewStart, region.file_offset);
+    const regionEnd = Math.min(
+      viewEnd,
+      region.file_offset + region.size
+    );
+    if (start >= regionEnd) return;
+    const x = (start - viewStart) / heatmap.size * width;
+    const end = (regionEnd - viewStart) / heatmap.size * width;
+    context.fillStyle = colors[region.kind] || "#929b96";
+    context.fillRect(x, 0, Math.max(1, end - x), height);
   });
-
-  const pages = state.snapshot.pages.filter((page) => page.segment_id === segment.id);
-  context.fillStyle = "#3f4a45";
-  pages.forEach((page) => {
-    const x = page.file_offset / segment.size * width;
-    context.fillRect(x, height - 12, Math.max(1, page.header_size / segment.size * width), 12);
-  });
-  context.fillStyle = "#aeb6b2";
-  const step = Math.max(1, Math.ceil(pages.length / Math.max(1, width / 3)));
-  for (let index = 0; index < pages.length; index += step) {
-    const x = pages[index].file_offset / segment.size * width;
-    context.fillRect(x, height - 4, 1, 4);
-  }
-
-  if (state.selectedPage) {
-    const x = state.selectedPage.file_offset / segment.size * width;
-    const span = Math.max(2, state.selectedPage.size / segment.size * width);
-    context.strokeStyle = "#54615b";
-    context.lineWidth = 1;
-    context.strokeRect(x, 0.5, span, height - 14);
-  }
-
-  if (state.selectedFragment) {
-    const x = state.selectedFragment.file_offset / segment.size * width;
-    const span = Math.max(2, state.selectedFragment.size / segment.size * width);
+  drawPageRange(context, width, height);
+  if (
+    state.selectedPage
+    && state.selectedPage.index >= heatmap.page_start
+    && state.selectedPage.index <= heatmap.page_end
+  ) {
+    const x = (state.selectedPage.file_offset - viewStart)
+      / heatmap.size * width;
+    const end = (
+      state.selectedPage.file_offset + state.selectedPage.size - viewStart
+    ) / heatmap.size * width;
     context.strokeStyle = "#101713";
-    context.lineWidth = 2;
-    context.strokeRect(x, 1, span, height - 16);
+    context.lineWidth = 1;
+    context.strokeRect(x + 0.5, 0.5, Math.max(1, end - x - 1), height - 1);
   }
+  if (state.hexOffset >= viewStart && state.hexOffset < viewEnd) {
+    const cursor = Math.min(
+      width - 0.5,
+      (state.hexOffset - viewStart) / heatmap.size * width
+    );
+    context.beginPath();
+    context.moveTo(cursor, 0);
+    context.lineTo(cursor, height);
+    context.strokeStyle = "#ffffff";
+    context.lineWidth = 3;
+    context.stroke();
+    context.beginPath();
+    context.moveTo(cursor, 0);
+    context.lineTo(cursor, height);
+    context.strokeStyle = "#101713";
+    context.lineWidth = 1;
+    context.stroke();
+  }
+}
 
-  const cursor = Math.min(width - 0.5, state.hexOffset / segment.size * width);
-  context.beginPath();
-  context.moveTo(cursor, 0);
-  context.lineTo(cursor, height);
-  context.strokeStyle = "#ffffff";
-  context.lineWidth = 3;
-  context.stroke();
-  context.beginPath();
-  context.moveTo(cursor, 0);
-  context.lineTo(cursor, height);
-  context.strokeStyle = "#101713";
-  context.lineWidth = 1;
-  context.stroke();
+function drawSegmentMap() {
+  if (!state.selectedSegment) return;
+  if (state.overviewMode === "summary") renderSummary();
+  else drawHeatmap();
+}
+
+function renderSummary() {
+  const allLoaded = state.summaryScope === "all"
+    && state.snapshot.segments.length > 1;
+  if (!allLoaded) state.summaryScope = "segment";
+  const statistics = allLoaded
+    ? state.snapshot.statistics
+    : state.selectedSegment.statistics;
+  $("#summary-segment").classList.toggle("active", !allLoaded);
+  $("#summary-segment").setAttribute("aria-pressed", String(!allLoaded));
+  $("#summary-all").classList.toggle("active", allLoaded);
+  $("#summary-all").setAttribute("aria-pressed", String(allLoaded));
+  $("#summary-all").disabled = state.snapshot.segments.length < 2;
+  $("#summary-total").textContent = `${formatNumber(
+    statistics.record_count
+  )} parsed records | ${formatBytes(statistics.combined_bytes)}`;
+
+  const rows = $("#summary-rows");
+  rows.replaceChildren();
+  const appendRow = (values, className = "") => {
+    const row = element("div", `summary-grid summary-row ${className}`.trim());
+    const share = statistics.combined_bytes
+      ? values.combined_bytes / statistics.combined_bytes * 100
+      : 0;
+    const shareCell = element("span", "summary-share mono", `${share.toFixed(1)}%`);
+    shareCell.style.setProperty("--summary-share", `${Math.min(100, share)}%`);
+    row.append(
+      element("span", "", values.rmgr),
+      element("span", "mono", formatNumber(values.record_count)),
+      element("span", "mono", formatBytes(values.record_bytes)),
+      element("span", "mono", formatBytes(values.fpi_bytes)),
+      element("span", "mono", formatBytes(values.combined_bytes)),
+      shareCell
+    );
+    rows.append(row);
+  };
+
+  statistics.rows.forEach((row) => appendRow(row));
+  appendRow(
+    {
+      rmgr: "Total",
+      record_count: statistics.record_count,
+      record_bytes: statistics.record_bytes,
+      fpi_bytes: statistics.fpi_bytes,
+      combined_bytes: statistics.combined_bytes,
+    },
+    "total"
+  );
+}
+
+function setSummaryScope(scope) {
+  state.summaryScope = scope === "all" ? "all" : "segment";
+  renderSummary();
+}
+
+function heatmapCellAtEvent(event) {
+  if (!state.selectedSegment || state.overviewMode !== "heatmap") return null;
+  const heatmap = currentHeatmap();
+  const rows = heatmap.rows || [];
+  if (!rows.length || !heatmap.bin_count) return null;
+  const rect = event.currentTarget.getBoundingClientRect();
+  const x = Math.max(0, Math.min(rect.width - 1, event.clientX - rect.left));
+  const y = Math.max(0, Math.min(rect.height - 1, event.clientY - rect.top));
+  const binIndex = Math.min(
+    heatmap.bin_count - 1,
+    Math.floor(x / rect.width * heatmap.bin_count)
+  );
+  const rowIndex = Math.min(rows.length - 1, Math.floor(y / HEATMAP_ROW_HEIGHT));
+  return { heatmap, row: rows[rowIndex], rowIndex, binIndex };
+}
+
+function pageIndexAtHeatmapEvent(event) {
+  const heatmap = currentHeatmap();
+  const rect = event.currentTarget.getBoundingClientRect();
+  const ratio = Math.max(
+    0,
+    Math.min(1, (event.clientX - rect.left) / rect.width)
+  );
+  return Math.min(
+    heatmap.page_end,
+    heatmap.page_start + Math.floor(ratio * heatmap.page_count)
+  );
+}
+
+function orderedPageRange(first, second) {
+  return {
+    start: Math.min(first, second),
+    end: Math.max(first, second),
+  };
+}
+
+function positionHeatmapTooltip(event) {
+  const tooltip = $("#heatmap-tooltip");
+  const width = 310;
+  tooltip.style.left = `${Math.max(
+    8,
+    Math.min(window.innerWidth - width, event.clientX + 12)
+  )}px`;
+  tooltip.style.top = `${Math.max(
+    8,
+    Math.min(window.innerHeight - 112, event.clientY + 12)
+  )}px`;
+}
+
+function showPageRangeTooltip(event, range) {
+  const segment = state.selectedSegment;
+  const start = range.start * segment.block_size;
+  const end = Math.min(segment.size, (range.end + 1) * segment.block_size);
+  const pageCount = range.end - range.start + 1;
+  const baseLsn = parseLsn(segment.base_lsn);
+  const tooltip = $("#heatmap-tooltip");
+  tooltip.textContent = [
+    `Pages ${range.start}-${range.end} (${formatNumber(pageCount)})`,
+    `${formatLsn(baseLsn + BigInt(start))} to ${formatLsn(baseLsn + BigInt(end))}`,
+    `${formatBytes(end - start)}`,
+    "Release to zoom and filter WAL Record Fragments",
+  ].join("\n");
+  tooltip.hidden = false;
+  positionHeatmapTooltip(event);
+}
+
+function heatmapCellTooltip(cell) {
+  const segment = state.selectedSegment;
+  const start = cell.heatmap.file_offset
+    + cell.binIndex * cell.heatmap.bin_size;
+  const end = Math.min(
+    cell.heatmap.file_offset + cell.heatmap.size,
+    start + cell.heatmap.bin_size
+  );
+  const firstPage = cell.heatmap.page_start
+    + cell.binIndex * cell.heatmap.pages_per_bin;
+  const lastPage = Math.min(
+    cell.heatmap.page_end,
+    Math.max(firstPage, Math.ceil(end / segment.block_size) - 1)
+  );
+  const byteCount = cell.row.bytes[cell.binIndex];
+  const density = end > start ? byteCount / (end - start) * 100 : 0;
+  const recordCount = cell.row.records[cell.binIndex];
+  const baseLsn = parseLsn(segment.base_lsn);
+  return [
+    cell.row.rmgr,
+    `Pages ${firstPage}-${lastPage}`,
+    `${formatLsn(baseLsn + BigInt(start))} to ${formatLsn(baseLsn + BigInt(end))}`,
+    `${formatBytes(byteCount)} record bytes (${density.toFixed(1)}% of range)`,
+    `${formatNumber(recordCount)} ${recordCount === 1 ? "record" : "records"}`,
+    byteCount
+      ? "Click to open the first record; drag to select pages"
+      : "No records in this range; drag to select pages",
+  ].join("\n");
+}
+
+function showHeatmapTooltip(event) {
+  const tooltip = $("#heatmap-tooltip");
+  const cell = heatmapCellAtEvent(event);
+  if (!cell) {
+    tooltip.hidden = true;
+    return;
+  }
+  tooltip.textContent = heatmapCellTooltip(cell);
+  tooltip.hidden = false;
+  positionHeatmapTooltip(event);
+}
+
+function segmentOffsetAtEvent(event) {
+  const heatmap = currentHeatmap();
+  const rect = event.currentTarget.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+  return Math.min(
+    heatmap.file_offset + heatmap.size - 1,
+    heatmap.file_offset + Math.floor(ratio * heatmap.size)
+  );
+}
+
+function showSegmentStatusTooltip(event) {
+  const offset = segmentOffsetAtEvent(event);
+  const page = pageAtOffset(offset);
+  const region = regionAtOffset(offset);
+  let label = "Parsed record area";
+  if (page && offset < page.file_offset + page.header_size) {
+    label = "WAL page header";
+  } else if (region) {
+    label = region.label;
+  }
+  const tooltip = $("#heatmap-tooltip");
+  tooltip.textContent = [
+    label,
+    page ? `Page ${page.index}` : "Outside known pages",
+    `File offset ${hex(offset, 8)}`,
+    formatLsn(parseLsn(state.selectedSegment.base_lsn) + BigInt(offset)),
+    "Click to open this page and byte offset",
+  ].join("\n");
+  tooltip.hidden = false;
+  positionHeatmapTooltip(event);
+}
+
+async function activateHeatmapCell(cell) {
+  const offset = cell.row.first_offsets[cell.binIndex];
+  if (offset < 0) return;
+  await selectPhysicalOffset(offset, { reveal: true });
+}
+
+function resetPageRangeSelection() {
+  const canvas = $("#heatmap-canvas");
+  state.zoomRequest += 1;
+  if (
+    heatmapDrag
+    && canvas.hasPointerCapture(heatmapDrag.pointerId)
+  ) {
+    canvas.releasePointerCapture(heatmapDrag.pointerId);
+  }
+  heatmapDrag = null;
+  state.selectedPageRange = null;
+  state.pageRangeDraft = null;
+  canvas.classList.remove("range-selecting");
+  $("#heatmap-tooltip").hidden = true;
+}
+
+function clearPageRange(refreshList = true) {
+  const hadRange = Boolean(
+    heatmapDrag || state.selectedPageRange || state.pageRangeDraft
+  );
+  resetPageRangeSelection();
+  drawSegmentMap();
+  if (hadRange && refreshList) return applyFilters();
+  return Promise.resolve();
+}
+
+async function commitPageRange(range) {
+  const previousHeatmap = currentHeatmap();
+  state.pageRangeDraft = range;
+  drawSegmentMap();
+  const request = ++state.zoomRequest;
+  const query = new URLSearchParams({
+    page_start: String(range.start),
+    page_end: String(range.end),
+  });
+  let heatmap;
+  try {
+    const response = await fetch(
+      `/api/segment/${state.selectedSegment.id}/heatmap?${query}`,
+      { cache: "no-store" }
+    );
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    heatmap = await response.json();
+  } catch (error) {
+    if (request === state.zoomRequest) {
+      state.pageRangeDraft = null;
+      drawSegmentMap();
+    }
+    throw error;
+  }
+  if (request !== state.zoomRequest) return;
+  if (
+    heatmap.page_start !== range.start
+    || heatmap.page_end !== range.end
+    || !Array.isArray(heatmap.rows)
+  ) {
+    state.pageRangeDraft = null;
+    drawSegmentMap();
+    throw new Error("Invalid zoom heatmap metadata");
+  }
+  if (
+    range.start !== previousHeatmap.page_start
+    || range.end !== previousHeatmap.page_end
+  ) {
+    state.zoomStack.push({
+      heatmap: previousHeatmap,
+      pageRange: state.selectedPageRange,
+    });
+  }
+  state.visibleHeatmap = heatmap;
+  state.selectedPageRange = range;
+  state.pageRangeDraft = null;
+  renderHeatmapScale();
+  updateZoomControls();
+  drawSegmentMap();
+  await applyFilters();
+  const firstMatch = state.filteredFragments[0];
+  if (firstMatch) {
+    await selectPhysicalOffset(
+      firstMatch.fragment.file_offset,
+      { reveal: true }
+    );
+    return;
+  }
+  const page = state.segmentPages[range.start];
+  if (page) await selectPhysicalOffset(page.file_offset);
+}
+
+async function zoomOut() {
+  if (!state.zoomStack.length) return;
+  state.zoomRequest += 1;
+  const previous = state.zoomStack.pop();
+  state.visibleHeatmap = previous.heatmap;
+  state.selectedPageRange = previous.pageRange;
+  state.pageRangeDraft = null;
+  renderHeatmapScale();
+  updateZoomControls();
+  drawSegmentMap();
+  await applyFilters(false);
+}
+
+async function resetZoom() {
+  if (heatmapIsFullSegment()) return;
+  state.zoomRequest += 1;
+  state.visibleHeatmap = state.selectedSegment.heatmap;
+  state.zoomStack = [];
+  state.selectedPageRange = null;
+  state.pageRangeDraft = null;
+  renderHeatmapScale();
+  updateZoomControls();
+  drawSegmentMap();
+  await applyFilters(false);
+}
+
+function beginHeatmapDrag(event) {
+  if (
+    event.button !== 0
+    || !state.selectedSegment
+    || state.overviewMode !== "heatmap"
+    || !state.segmentPages.length
+  ) {
+    return;
+  }
+  const pageIndex = pageIndexAtHeatmapEvent(event);
+  heatmapDrag = {
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    anchorPage: pageIndex,
+    currentPage: pageIndex,
+    moved: false,
+  };
+  state.pageRangeDraft = { start: pageIndex, end: pageIndex };
+  event.currentTarget.setPointerCapture(event.pointerId);
+  event.currentTarget.classList.add("range-selecting");
+  drawHeatmap();
+  event.preventDefault();
+}
+
+function moveHeatmapDrag(event) {
+  if (!heatmapDrag || event.pointerId !== heatmapDrag.pointerId) {
+    showHeatmapTooltip(event);
+    return;
+  }
+  const pageIndex = pageIndexAtHeatmapEvent(event);
+  heatmapDrag.currentPage = pageIndex;
+  heatmapDrag.moved = heatmapDrag.moved
+    || Math.abs(event.clientX - heatmapDrag.startX) >= 4;
+  state.pageRangeDraft = orderedPageRange(
+    heatmapDrag.anchorPage,
+    pageIndex
+  );
+  drawHeatmap();
+  showPageRangeTooltip(event, state.pageRangeDraft);
+}
+
+function finishHeatmapDrag(event, cancelled = false) {
+  if (!heatmapDrag || event.pointerId !== heatmapDrag.pointerId) return;
+  const drag = heatmapDrag;
+  const range = orderedPageRange(drag.anchorPage, drag.currentPage);
+  if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+    event.currentTarget.releasePointerCapture(event.pointerId);
+  }
+  heatmapDrag = null;
+  state.pageRangeDraft = null;
+  event.currentTarget.classList.remove("range-selecting");
+  $("#heatmap-tooltip").hidden = true;
+
+  if (cancelled) {
+    drawHeatmap();
+    return;
+  }
+  if (!drag.moved) {
+    const cell = heatmapCellAtEvent(event);
+    if (cell) activateHeatmapCell(cell).catch(reportFragmentError);
+    return;
+  }
+  commitPageRange(range).catch(reportFragmentError);
+}
+
+function setOverviewMode(mode) {
+  state.overviewMode = mode === "summary" ? "summary" : "heatmap";
+  const heatmapActive = state.overviewMode === "heatmap";
+  const summaryActive = state.overviewMode === "summary";
+  $("#heatmap-view").hidden = !heatmapActive;
+  $("#summary-view").hidden = !summaryActive;
+  $("#segment-scale").hidden = summaryActive;
+  $("#heatmap-mode").classList.toggle("active", heatmapActive);
+  $("#heatmap-mode").setAttribute("aria-pressed", String(heatmapActive));
+  $("#summary-mode").classList.toggle("active", summaryActive);
+  $("#summary-mode").setAttribute("aria-pressed", String(summaryActive));
+  $("#heatmap-tooltip").hidden = true;
+  updateZoomControls();
+  drawSegmentMap();
 }
 
 function fragmentAtOffset(offset) {
@@ -618,8 +1237,31 @@ function byteTooltip(value, fileOffset, component) {
   return lines.join("\n");
 }
 
+function updatePageNavigation() {
+  const pageCount = state.segmentPages.length;
+  const selectedIndex = state.selectedPage?.index;
+  const hasSelection = Number.isInteger(selectedIndex);
+  const heatmap = currentHeatmap();
+  const firstIndex = heatmap?.page_start || 0;
+  const lastIndex = heatmap?.page_end ?? pageCount - 1;
+  $("#page-first").disabled =
+    !pageCount || (hasSelection && selectedIndex <= firstIndex);
+  $("#page-prev").disabled = !hasSelection || selectedIndex <= firstIndex;
+  $("#page-next").disabled = !hasSelection || selectedIndex >= lastIndex;
+  $("#page-last").disabled = !pageCount
+    || (hasSelection && selectedIndex >= lastIndex);
+}
+
 function updateOverviewStatus() {
   if (!state.selectedSegment) return;
+  updatePageNavigation();
+  const heatmap = currentHeatmap();
+  if (!heatmapIsFullSegment()) {
+    $("#overview-status").textContent = `Pages ${
+      heatmap.page_start
+    }-${heatmap.page_end} | ${formatNumber(heatmap.page_count)}-page zoom`;
+    return;
+  }
   if (state.selectedPage) {
     $("#overview-status").textContent =
       `Page ${state.selectedPage.index} | ${
@@ -667,7 +1309,8 @@ async function selectPhysicalOffset(
   if (pageChanged || state.loadedPageId !== page.id) {
     const loaded = await loadPageFragments(page);
     if (!loaded || state.selectedPage?.id !== page.id) return null;
-    await applyFilters();
+    if (state.selectedPageRange) updateOverviewStatus();
+    else await applyFilters();
   } else {
     updateOverviewStatus();
   }
@@ -715,6 +1358,17 @@ function selectPage(page, requestedOffset = page.file_offset) {
     requestedOffset,
     { fallbackToFirstFragment: true }
   );
+}
+
+function navigatePage(pageIndex) {
+  const page = state.segmentPages[pageIndex];
+  if (!page) return Promise.resolve();
+  return selectPage(page);
+}
+
+async function navigateSinglePage(pageIndex) {
+  await clearPageRange();
+  await navigatePage(pageIndex);
 }
 
 async function selectRecord(
@@ -1023,8 +1677,11 @@ async function selectSegment(segmentId, selectInitialRecord = true) {
   state.fragmentRequest += 1;
   state.detailRequest += 1;
   state.hexRequest += 1;
+  state.zoomRequest += 1;
   state.hexOffset = 0;
   state.selectedSegment = segment;
+  state.visibleHeatmap = segment.heatmap;
+  state.zoomStack = [];
   state.segmentPages = state.snapshot.pages
     .filter((page) => page.segment_id === segment.id)
     .sort((a, b) => a.file_offset - b.file_offset);
@@ -1040,13 +1697,18 @@ async function selectSegment(segmentId, selectInitialRecord = true) {
   state.selectedRecord = null;
   state.selectedFragment = null;
   state.selectedPage = null;
+  state.selectedPageRange = null;
+  state.pageRangeDraft = null;
   state.selectedDetail = null;
+  heatmapDrag = null;
+  $("#heatmap-canvas").classList.remove("range-selecting");
   $("#segment-select").value = String(segment.id);
   const pageJump = $("#page-jump");
   pageJump.value = "";
   pageJump.max = String(Math.max(0, state.segmentPages.length - 1));
   pageJump.placeholder = `0-${Math.max(0, state.segmentPages.length - 1)}`;
   renderSegmentDetails();
+  updateZoomControls();
   $("#record-spacer").style.height = "0";
   $("#record-rows").replaceChildren();
   $("#record-count").textContent = "";
@@ -1076,6 +1738,15 @@ async function goToRecord(record) {
   if (!fragment) return;
   if (fragment.segment_id !== state.selectedSegment.id) {
     await selectSegment(fragment.segment_id, false);
+  }
+  const pageIndex = Math.floor(
+    fragment.file_offset / state.selectedSegment.block_size
+  );
+  if (
+    pageIndex < currentHeatmap().page_start
+    || pageIndex > currentHeatmap().page_end
+  ) {
+    await resetZoom();
   }
   await selectPhysicalOffset(
     fragment.file_offset,
@@ -1123,14 +1794,18 @@ function scheduleLayoutRefresh() {
   });
 }
 
+function minimumRecordPaneHeight() {
+  return window.innerWidth <= 760 ? 150 : 170;
+}
+
 function hexPaneBounds() {
   const explorer = $(".explorer");
   const overviewHeight = $(".segment-overview").getBoundingClientRect().height;
-  const separatorHeight = $("#hex-resizer").getBoundingClientRect().height;
-  const minimumRecordHeight = window.innerWidth <= 760 ? 150 : 170;
+  const separatorHeight = $("#hex-resizer").getBoundingClientRect().height
+    + $("#overview-resizer").getBoundingClientRect().height;
   const maximum = Math.max(
     140,
-    explorer.clientHeight - overviewHeight - separatorHeight - minimumRecordHeight
+    explorer.clientHeight - overviewHeight - separatorHeight - minimumRecordPaneHeight()
   );
   return { minimum: Math.min(140, maximum), maximum };
 }
@@ -1166,6 +1841,118 @@ function restoreHexPaneHeight() {
     console.debug("Unable to restore pane height", error);
   }
   setHexPaneHeight(Number.isFinite(value) ? value : currentHexPaneHeight());
+}
+
+function overviewPaneBounds() {
+  const explorer = $(".explorer");
+  const hexHeight = $("#hex-pane").getBoundingClientRect().height;
+  const separatorHeight = $("#hex-resizer").getBoundingClientRect().height
+    + $("#overview-resizer").getBoundingClientRect().height;
+  const minimum = 115;
+  const maximum = Math.max(
+    minimum,
+    explorer.clientHeight - hexHeight - separatorHeight - minimumRecordPaneHeight()
+  );
+  return { minimum: Math.min(minimum, maximum), maximum };
+}
+
+function setOverviewPaneHeight(height, persist = false) {
+  const bounds = overviewPaneBounds();
+  const value = Math.round(Math.max(bounds.minimum, Math.min(bounds.maximum, height)));
+  $(".explorer").style.setProperty("--overview-pane-height", `${value}px`);
+  const resizer = $("#overview-resizer");
+  resizer.setAttribute("aria-valuemin", String(bounds.minimum));
+  resizer.setAttribute("aria-valuemax", String(bounds.maximum));
+  resizer.setAttribute("aria-valuenow", String(value));
+  resizer.setAttribute("aria-valuetext", `${value} pixels`);
+  if (persist) {
+    try {
+      localStorage.setItem(OVERVIEW_PANE_STORAGE_KEY, String(value));
+    } catch (error) {
+      console.debug("Unable to persist overview height", error);
+    }
+  }
+  scheduleLayoutRefresh();
+}
+
+function currentOverviewPaneHeight() {
+  return $(".segment-overview").getBoundingClientRect().height;
+}
+
+function defaultOverviewPaneHeight() {
+  return window.innerWidth <= 760 ? 145 : DEFAULT_OVERVIEW_PANE_HEIGHT;
+}
+
+function restoreOverviewPaneHeight() {
+  let value = null;
+  try {
+    value = Number.parseInt(localStorage.getItem(OVERVIEW_PANE_STORAGE_KEY), 10);
+  } catch (error) {
+    console.debug("Unable to restore overview height", error);
+  }
+  setOverviewPaneHeight(
+    Number.isFinite(value) ? value : currentOverviewPaneHeight()
+  );
+}
+
+function setupOverviewResizer() {
+  const resizer = $("#overview-resizer");
+  let drag = null;
+
+  const finishDrag = (event) => {
+    if (!drag) return;
+    if (event && resizer.hasPointerCapture(event.pointerId)) {
+      resizer.releasePointerCapture(event.pointerId);
+    }
+    drag = null;
+    resizer.classList.remove("active");
+    document.body.classList.remove("is-resizing");
+    setOverviewPaneHeight(currentOverviewPaneHeight(), true);
+  };
+
+  resizer.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    drag = {
+      pointerId: event.pointerId,
+      startY: event.clientY,
+      startHeight: currentOverviewPaneHeight(),
+    };
+    resizer.setPointerCapture(event.pointerId);
+    resizer.classList.add("active");
+    document.body.classList.add("is-resizing");
+    event.preventDefault();
+  });
+  resizer.addEventListener("pointermove", (event) => {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    setOverviewPaneHeight(drag.startHeight + event.clientY - drag.startY);
+  });
+  resizer.addEventListener("pointerup", finishDrag);
+  resizer.addEventListener("pointercancel", finishDrag);
+  resizer.addEventListener("dblclick", () => {
+    setOverviewPaneHeight(defaultOverviewPaneHeight(), true);
+  });
+  resizer.addEventListener("keydown", (event) => {
+    const increments = {
+      ArrowDown: 24,
+      ArrowUp: -24,
+      PageDown: 80,
+      PageUp: -80,
+    };
+    if (event.key in increments) {
+      setOverviewPaneHeight(
+        currentOverviewPaneHeight() + increments[event.key],
+        true
+      );
+      event.preventDefault();
+    } else if (event.key === "Home" || event.key === "Enter") {
+      setOverviewPaneHeight(defaultOverviewPaneHeight(), true);
+      event.preventDefault();
+    } else if (event.key === "End") {
+      setOverviewPaneHeight(overviewPaneBounds().maximum, true);
+      event.preventDefault();
+    }
+  });
+  restoreOverviewPaneHeight();
 }
 
 function setupHexResizer() {
@@ -1370,16 +2157,20 @@ function refreshFilters(resetScroll = true) {
 
 function setupEvents() {
   setupHexResizer();
+  setupOverviewResizer();
   setupColumnResizers();
   $("#segment-select").addEventListener("change", (event) => {
     selectSegment(Number(event.target.value)).catch(reportFragmentError);
   });
   $("#record-search").addEventListener("input", () => {
-    if (!state.selectedPage) state.fragmentRequest += 1;
+    if (usesRemoteFragmentWindow()) state.fragmentRequest += 1;
     window.clearTimeout(state.filterTimer);
     state.filterTimer = window.setTimeout(refreshFilters, 200);
   });
-  $("#rmgr-filter").addEventListener("change", () => refreshFilters());
+  $("#rmgr-filter").addEventListener("change", () => {
+    refreshFilters();
+    drawSegmentMap();
+  });
   $("#fpi-filter").addEventListener("change", () => refreshFilters());
   $("#crc-filter").addEventListener("change", () => refreshFilters());
   $("#record-viewport").addEventListener("scroll", handleRecordScroll);
@@ -1412,6 +2203,7 @@ function setupEvents() {
     try {
       const response = await fetch(`/api/record/${recordId}`, { cache: "no-store" });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      await clearPageRange();
       await goToRecord(await response.json());
     } catch (error) {
       input.setCustomValidity(`Unable to load record: ${error.message}`);
@@ -1420,12 +2212,37 @@ function setupEvents() {
   });
   $("#clear-page-filter").addEventListener("click", () => {
     state.fragmentRequest += 1;
+    resetPageRangeSelection();
+    state.zoomRequest += 1;
+    state.visibleHeatmap = state.selectedSegment.heatmap;
+    state.zoomStack = [];
     state.selectedPage = null;
     state.loadedPageId = null;
     state.segmentFragments = [];
     $("#page-jump").value = "";
+    renderHeatmapScale();
+    updateZoomControls();
+    updatePageNavigation();
     refreshFilters();
     drawSegmentMap();
+  });
+  $("#page-first").addEventListener("click", () => {
+    navigateSinglePage(currentHeatmap().page_start).catch(reportFragmentError);
+  });
+  $("#page-prev").addEventListener("click", () => {
+    if (!state.selectedPage) return;
+    navigateSinglePage(
+      Math.max(currentHeatmap().page_start, state.selectedPage.index - 1)
+    ).catch(reportFragmentError);
+  });
+  $("#page-next").addEventListener("click", () => {
+    if (!state.selectedPage) return;
+    navigateSinglePage(
+      Math.min(currentHeatmap().page_end, state.selectedPage.index + 1)
+    ).catch(reportFragmentError);
+  });
+  $("#page-last").addEventListener("click", () => {
+    navigateSinglePage(currentHeatmap().page_end).catch(reportFragmentError);
   });
   $("#page-jump").addEventListener("input", (event) => {
     event.target.setCustomValidity("");
@@ -1444,41 +2261,82 @@ function setupEvents() {
     }
     input.setCustomValidity("");
     try {
+      if (
+        page.index < currentHeatmap().page_start
+        || page.index > currentHeatmap().page_end
+      ) {
+        await resetZoom();
+      }
+      await clearPageRange();
       await selectPage(page);
     } catch (error) {
       input.setCustomValidity(`Unable to load page: ${error.message}`);
       input.reportValidity();
     }
   });
-  $("#segment-map").addEventListener("click", (event) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-    const offset = Math.min(
-      state.selectedSegment.size - 1,
-      Math.floor(ratio * state.selectedSegment.size)
-    );
-    const page = pageAtOffset(offset);
-    if (page) selectPage(page, offset).catch(reportFragmentError);
+  $("#heatmap-mode").addEventListener("click", () => setOverviewMode("heatmap"));
+  $("#summary-mode").addEventListener("click", () => setOverviewMode("summary"));
+  $("#summary-segment").addEventListener("click", () => {
+    setSummaryScope("segment");
   });
-  $("#segment-map").addEventListener("mousemove", (event) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-    const offset = Math.min(
-      state.selectedSegment.size - 1,
-      Math.floor(ratio * state.selectedSegment.size)
-    );
+  $("#summary-all").addEventListener("click", () => {
+    setSummaryScope("all");
+  });
+  $("#zoom-out").addEventListener("click", () => {
+    zoomOut().catch(reportFragmentError);
+  });
+  $("#zoom-reset").addEventListener("click", () => {
+    resetZoom().catch(reportFragmentError);
+  });
+  $("#heatmap-canvas").addEventListener("pointerdown", beginHeatmapDrag);
+  $("#heatmap-canvas").addEventListener("pointermove", moveHeatmapDrag);
+  $("#heatmap-canvas").addEventListener("pointerup", (event) => {
+    finishHeatmapDrag(event);
+  });
+  $("#heatmap-canvas").addEventListener("pointercancel", (event) => {
+    finishHeatmapDrag(event, true);
+  });
+  $("#heatmap-canvas").addEventListener("pointerleave", () => {
+    if (!heatmapDrag) $("#heatmap-tooltip").hidden = true;
+  });
+  $("#segment-status-strip").addEventListener("click", (event) => {
+    const offset = segmentOffsetAtEvent(event);
     const page = pageAtOffset(offset);
-    const selected = fragmentAtOffset(offset);
-    const details = [
-      page ? `Page ${page.index}` : "",
-      formatLsn(parseLsn(state.selectedSegment.base_lsn) + BigInt(offset)),
-      selected
-        ? `record #${selected.record.id} ${selected.record.rmgr} ${
-          selected.record.record_type || ""
-        }`
-        : "",
-    ].filter(Boolean);
-    event.currentTarget.title = details.join(" | ");
+    if (!page) return;
+    selectPage(page, offset).catch(reportFragmentError);
+  });
+  $("#segment-status-strip").addEventListener(
+    "mousemove",
+    showSegmentStatusTooltip
+  );
+  $("#segment-status-strip").addEventListener("mouseleave", () => {
+    $("#heatmap-tooltip").hidden = true;
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (heatmapDrag || state.pageRangeDraft) {
+      const canvas = $("#heatmap-canvas");
+      if (
+        heatmapDrag
+        && canvas.hasPointerCapture(heatmapDrag.pointerId)
+      ) {
+        canvas.releasePointerCapture(heatmapDrag.pointerId);
+      }
+      heatmapDrag = null;
+      state.pageRangeDraft = null;
+      canvas.classList.remove("range-selecting");
+      $("#heatmap-tooltip").hidden = true;
+      drawSegmentMap();
+      event.preventDefault();
+      return;
+    }
+    if (!heatmapIsFullSegment()) {
+      zoomOut().catch(reportFragmentError);
+      event.preventDefault();
+    } else if (state.selectedPageRange) {
+      clearPageRange().catch(reportFragmentError);
+      event.preventDefault();
+    }
   });
   $("#hex-prev").addEventListener("click", () => {
     selectPhysicalOffset(
@@ -1518,6 +2376,7 @@ function setupEvents() {
     if (event.key === "Enter") jump();
   });
   window.addEventListener("resize", () => {
+    setOverviewPaneHeight(currentOverviewPaneHeight());
     setHexPaneHeight(currentHexPaneHeight());
     if (getComputedStyle($("#left-resizer")).display !== "none") {
       setSidePaneWidth("left", currentSidePaneWidth("left"));
@@ -1540,9 +2399,13 @@ async function start() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     state.snapshot = await response.json();
     if (
-      state.snapshot.schema_version !== 2
+      state.snapshot.schema_version !== 5
       || !Array.isArray(state.snapshot.resource_managers)
-      || !state.snapshot.segments.every((segment) => Array.isArray(segment.map_bins))
+      || !Array.isArray(state.snapshot.statistics?.rows)
+      || !state.snapshot.segments.every(
+        (segment) => Array.isArray(segment.heatmap?.rows)
+          && Array.isArray(segment.statistics?.rows)
+      )
     ) {
       throw new Error("Viewer metadata is outdated; restart pg_walviz");
     }

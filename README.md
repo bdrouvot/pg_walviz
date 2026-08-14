@@ -11,7 +11,8 @@ Current release: `v0.1.0-beta.1`.
 
 `pg_walviz` presents the same WAL data at three synchronized levels:
 
-- The segment overview locates WAL pages and physical byte offsets.
+- The segment overview locates WAL activity and summarizes parsed records by
+  resource manager.
 - WAL Record Fragments lists every record portion stored on the selected page
   and supports direct page and record-number navigation.
 - The record inspector and Physical Bytes view expose decoded record
@@ -83,10 +84,24 @@ Use `--pg-waldump none` when only physical decoding is required.
 
 ## Views
 
-- The segment map displays binned record-fragment coverage, WAL page headers,
-  continuations, zero-filled space, and unparsed bytes across the entire
-  segment. Clicking it selects the corresponding WAL page and physical byte
-  offset. A page-number field provides direct access.
+- The segment overview switches between a spatial resource-manager heatmap
+  and a Summary table. The heatmap uses page-aligned ranges on the horizontal
+  axis and resource managers on the vertical axis; its yellow-to-red scale
+  represents record-byte density in each range. Clicking a populated cell
+  opens its first record without changing the active filters. Dragging
+  horizontally in either direction selects an inclusive WAL-page range;
+  releasing immediately re-bins and zooms the heatmap, Regions strip, and LSN
+  scale while filtering WAL Record Fragments to that range. Further drags
+  create nested zooms. Zoom out returns to the previous range, while Full
+  segment and All pages reset the overview. `Esc` cancels an active drag or
+  moves out one zoom level. The Regions strip follows the visible range and
+  marks continuation, zero-fill, and unparsed bytes while supporting
+  physical-position navigation. First, previous, next, and last controls
+  navigate WAL pages, and a page-number field provides direct access.
+- Summary reports parsed record count, record bytes, stored full-page-image
+  bytes, combined bytes, and combined-byte share for each resource manager.
+  It can cover the selected segment or all loaded segments. Its rows are
+  informational and do not alter record filters.
 - The fragment list has one row for each `(WAL page, record)` pair. A record
   spanning several pages therefore appears on several rows with the same
   record number. Selecting a page loads its fragment metadata. The All pages
@@ -97,6 +112,9 @@ Use `--pg-waldump none` when only physical decoding is required.
 - Record-number lookup and previous/next-fragment controls select the
   corresponding page, record inspector, and physical bytes. Byte-range
   navigation likewise updates the selected page and record fragment.
+- The horizontal dividers above and below WAL Record Fragments resize the
+  segment overview and Physical Bytes panes. Double-clicking either divider
+  restores its default size.
 - The record inspector loads the selected record's full physical layout on
   demand. It shows fragmentation, CRC values and validation source, main data,
   relation block references, image compression, omitted holes, and flags.
@@ -108,6 +126,17 @@ Use `--pg-waldump none` when only physical decoding is required.
   directly. Hovering over a byte reports its value, file offset, LSN, WAL page,
   physical region, record and fragment, XID, and decoded component information
   when available.
+
+Heatmap record bytes include record headers, block-reference metadata, block
+data, main data, and full-page images. WAL page headers and record alignment
+padding are excluded. The heatmap is calculated from metadata gathered during
+the existing startup parse and does not perform another read of the WAL files.
+
+Summary record bytes exclude stored full-page-image payloads; combined bytes
+include them. For selected-segment scope, a record is attributed to the
+segment where it starts, including a record that continues into the next
+segment. Page headers, alignment padding, zero-fill, and unparsed ranges are
+not included in the record statistics.
 
 Zero bytes are labeled as padding only when record alignment proves that
 classification. Other zero-filled ranges remain distinct from alignment
@@ -245,9 +274,9 @@ physical parser's assumptions.
 - All selected segment contents are read into memory before physical parsing.
   Compact record summaries, fragment indexes, regions, and captured
   `pg_waldump` output require additional server memory.
-- The initial browser snapshot contains segment summaries, pages, a binned
-  segment map, special regions, and diagnostics. It does not contain the full
-  record index.
+- The initial browser snapshot contains segment summaries, pages, heatmap
+  bins, special regions, and diagnostics. It does not contain the full record
+  index.
 - Fragment metadata is loaded when a page is selected. The All pages view
   requests filtered, paginated windows. Full record components and block
   references are reconstructed from the WAL bytes only when that record is
@@ -255,9 +284,10 @@ physical parser's assumptions.
 - For large input, inspect one segment file at a time rather than an entire
   directory. `--pg-waldump none` avoids description enrichment and can reduce
   server startup time and memory.
-- The full-segment map compresses many pages and records into the available
-  screen width. A visible pixel can represent multiple physical objects; use
-  page selection and Physical Bytes for exact inspection.
+- The heatmap compresses many pages and records into the available screen
+  width. A visible cell can represent multiple physical objects; drag across
+  a range to re-bin and zoom it, then use page selection and Physical Bytes
+  for exact inspection.
 - Large segment sizes, many segments, or WAL containing many small records can
   still cause long server startup times and high server memory use. Metadata
   loading reduces initial JSON transfer and browser memory; it does not make

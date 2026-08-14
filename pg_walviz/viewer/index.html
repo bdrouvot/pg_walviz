@@ -47,11 +47,9 @@
       </section>
 
       <section>
-        <h2>Physical Regions</h2>
+        <h2>Regions Strip</h2>
         <div class="legend">
-          <span><i class="swatch record"></i>Record</span>
-          <span><i class="swatch header"></i>Page header</span>
-          <span><i class="swatch padding"></i>Alignment</span>
+          <span><i class="swatch parsed"></i>Parsed area</span>
           <span><i class="swatch continuation"></i>Continuation</span>
           <span><i class="swatch zero"></i>Zero-fill</span>
           <span><i class="swatch invalid"></i>Unparsed</span>
@@ -68,26 +66,85 @@
       <section class="segment-overview">
         <div class="section-heading">
           <div class="segment-heading-title">
-            <h1 id="segment-name">WAL segment</h1>
-            <span id="segment-range" class="muted mono"></span>
+            <div class="segment-title-copy">
+              <h1 id="segment-name">WAL segment</h1>
+              <span id="segment-range" class="muted mono"></span>
+            </div>
+            <div class="overview-mode" role="group" aria-label="Segment overview mode">
+              <button id="heatmap-mode" type="button" class="active"
+                      aria-pressed="true">Heatmap</button>
+              <button id="summary-mode" type="button"
+                      aria-pressed="false">Summary</button>
+            </div>
+            <div id="zoom-actions" class="zoom-actions" hidden>
+              <button id="zoom-out" type="button">Zoom out</button>
+              <button id="zoom-reset" type="button">Full segment</button>
+            </div>
           </div>
           <div class="overview-actions">
             <span id="overview-status" class="mono"></span>
             <form id="page-jump-form" class="page-jump">
+              <button id="page-first" class="page-nav-button" type="button"
+                      title="First WAL page" aria-label="First WAL page">|&larr;</button>
+              <button id="page-prev" class="page-nav-button" type="button"
+                      title="Previous WAL page" aria-label="Previous WAL page">&larr;</button>
               <label for="page-jump">Page</label>
               <input id="page-jump" class="mono" type="number" min="0" step="1"
                      required>
               <button type="submit">Go</button>
+              <button id="page-next" class="page-nav-button" type="button"
+                      title="Next WAL page" aria-label="Next WAL page">&rarr;</button>
+              <button id="page-last" class="page-nav-button" type="button"
+                      title="Last WAL page" aria-label="Last WAL page">&rarr;|</button>
             </form>
           </div>
         </div>
-        <canvas id="segment-map" class="segment-map" height="76"></canvas>
-        <div class="map-scale">
+        <div id="heatmap-view" class="overview-map-view heatmap-view">
+          <div class="heatmap-viewport">
+            <div id="heatmap-content" class="heatmap-content">
+              <div id="heatmap-labels" class="heatmap-labels"></div>
+              <canvas id="heatmap-canvas" class="heatmap-canvas"></canvas>
+            </div>
+          </div>
+          <div class="status-strip-row">
+            <span>Regions</span>
+            <canvas id="segment-status-strip" class="segment-status-strip"
+                    height="13"></canvas>
+          </div>
+        </div>
+        <div id="summary-view" class="overview-map-view summary-view" hidden>
+          <div class="summary-toolbar">
+            <div class="summary-scope" role="group" aria-label="Summary scope">
+              <button id="summary-segment" class="active" type="button"
+                      aria-pressed="true">Selected segment</button>
+              <button id="summary-all" type="button"
+                      aria-pressed="false">All loaded</button>
+            </div>
+            <span id="summary-total" class="mono muted"></span>
+          </div>
+          <div class="summary-scroll">
+            <div class="summary-grid summary-columns" aria-hidden="true">
+              <span>Resource manager</span>
+              <span>Records</span>
+              <span>Record bytes</span>
+              <span>FPI bytes</span>
+              <span>Combined</span>
+              <span>Share</span>
+            </div>
+            <div id="summary-rows" class="summary-rows"></div>
+          </div>
+        </div>
+        <div id="segment-scale" class="map-scale">
           <span id="scale-start" class="mono"></span>
           <span id="scale-middle" class="mono"></span>
           <span id="scale-end" class="mono"></span>
         </div>
       </section>
+
+      <div id="overview-resizer" class="pane-resizer" role="separator"
+           aria-label="Resize segment overview" aria-orientation="horizontal"
+           aria-valuemin="115" aria-valuenow="155" tabindex="0"
+           title="Drag to resize; double-click to reset"></div>
 
       <section class="record-list-pane">
         <div class="record-list-heading">
@@ -198,6 +255,8 @@
       </section>
     </aside>
   </div>
+
+  <div id="heatmap-tooltip" class="heatmap-tooltip" role="tooltip" hidden></div>
 
   <script type="module" src="/app.js"></script>
 </body>
