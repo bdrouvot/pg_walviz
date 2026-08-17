@@ -7,6 +7,8 @@ import os
 import re
 import struct
 
+# These values mirror PostgreSQL generic WAL structures. Resource manager
+# payloads are intentionally left opaque.
 
 SHORT_PAGE_HEADER = 24
 LONG_PAGE_HEADER = 40
@@ -107,6 +109,7 @@ CURRENT_IMAGE_FLAGS = {
     ),
 }
 
+# Page magic selects version specific flags. Unknown magic is rejected.
 FORMAT_PROFILES = {
     0xD10D: _format_profile(
         "PostgreSQL 14",
@@ -207,6 +210,8 @@ def _detect_format(data, path):
         raise WalFormatError("%s is too short for a WAL long page header" % path)
     candidates = []
     recognized_magic = False
+    # Try both byte orders. The long page header provides segment geometry
+    # and the base LSN.
     for endian, label in (("<", "little"), (">", "big")):
         magic, info, timeline, pageaddr, remaining = struct.unpack_from(
             endian + "HHIQI", data, 0
@@ -286,6 +291,8 @@ class WalParser(object):
         self._region_id = 0
 
     def parse(self):
+        # Index pages before records because a record can cross page and
+        # segment boundaries.
         for index, path in enumerate(self.paths):
             self._load_segment(index, path)
         self.segments.sort(key=lambda item: (item["base_lsn_value"], item["name"]))
@@ -310,8 +317,10 @@ class WalParser(object):
                         },
                     )
 
+        # Only contiguous compatible segments can satisfy record continuations.
         for group in self._segment_groups():
             self._parse_group(group)
+        # Classify remaining gaps after records and proven padding are known.
         self._fill_unclassified_ranges()
 
         for segment in self.segments:
@@ -524,6 +533,8 @@ class WalParser(object):
         if not first_page["valid"]:
             return
         current = first_page["lsn_value"] + first_page["header_size"]
+        # A supplied segment group may begin in the middle of a record.
+        # Consume that continuation before looking for the first record header.
         if first_page["flags"] & XLP_FIRST_IS_CONTRECORD:
             try:
                 _, fragments, end_lsn = self._read_logical(
@@ -622,6 +633,8 @@ class WalParser(object):
         remaining = length
         logical_offset = 0
         first_fragment = True
+        # WAL page headers interrupt physical storage but are not record bytes.
+        # Preserve fragments so logical offsets can be mapped back to files.
         while remaining:
             segment, file_offset = self._locate_lsn(position)
             if segment is None:
@@ -784,6 +797,8 @@ class WalParser(object):
             }
         ]
         locator = None
+        # Block reference headers precede every payload in a WAL record.
+        # data_total tracks the payload sizes and identifies where headers end.
         try:
             while total - cursor > data_total:
                 block_id = data[cursor]
@@ -986,6 +1001,8 @@ class WalParser(object):
                     "fragment lengths account for %d bytes, but %d remain"
                     % (data_total, total - cursor)
                 )
+            # Payloads follow the metadata: image and block data for each block,
+            # followed by the resource manager main data.
             payload = cursor
             for block in blocks:
                 if block["has_image"]:
@@ -1118,6 +1135,8 @@ class WalParser(object):
         self._region_id += 1
 
     def _fill_unclassified_ranges(self):
+        # Merge known coverage before deciding whether each remaining range
+        # is zero fill or unparsed data.
         for segment in self.segments:
             for page in segment["_pages"]:
                 page_start = page["file_offset"]

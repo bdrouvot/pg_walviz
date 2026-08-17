@@ -15,6 +15,8 @@ const SIDE_PANE_STORAGE_KEYS = {
 };
 const $ = (selector) => document.querySelector(selector);
 
+// Every pane renders from this shared selection state. Request counters stop
+// older responses from replacing newer selections.
 const state = {
   snapshot: null,
   selectedSegment: null,
@@ -58,6 +60,7 @@ const heatmapColors = [
   [189, 0, 38],
 ];
 
+// These keys match component kinds emitted by the generic WAL decoder.
 const layoutColors = {
   "record-header": "#4b5563",
   "block-header": "#2563a6",
@@ -289,6 +292,8 @@ async function fetchFragmentWindow(offset, resetScroll = false) {
   );
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const result = await response.json();
+  // Scrolling and filtering can overlap. Only the newest response owns
+  // the virtual list.
   if (request !== state.fragmentRequest || !usesRemoteFragmentWindow()) return;
   state.fragmentTotal = result.total;
   state.fragmentOffset = result.offset;
@@ -424,6 +429,8 @@ async function applyFilters(resetScroll = true) {
   updateFragmentNavigation();
 }
 
+// The spacer represents the full result set. Only the fetched window
+// gets materialized as absolutely positioned rows.
 function renderVirtualRows() {
   const rows = $("#record-rows");
   rows.replaceChildren();
@@ -524,6 +531,7 @@ function renderHeatmapLabels(rows) {
   });
 }
 
+// Square root scaling keeps low density activity visible.
 function heatmapDensityColor(density) {
   const scaled = Math.sqrt(Math.max(0, Math.min(1, density)))
     * (heatmapColors.length - 1);
@@ -984,6 +992,8 @@ async function commitPageRange(range) {
     drawSegmentMap();
     throw new Error("Invalid zoom heatmap metadata");
   }
+  // Retain fetched levels so Zoom out can restore a range without another
+  // server request.
   if (
     range.start !== previousHeatmap.page_start
     || range.end !== previousHeatmap.page_end
@@ -2398,6 +2408,7 @@ async function start() {
     const response = await fetch("/api/snapshot", { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     state.snapshot = await response.json();
+    // Fail early when server metadata and browser assets disagree.
     if (
       state.snapshot.schema_version !== 5
       || !Array.isArray(state.snapshot.resource_managers)

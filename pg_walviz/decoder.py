@@ -70,6 +70,8 @@ def enrich_snapshot(snapshot, executable):
         }
         return snapshot
 
+    # The internal parser owns physical boundaries. pg_waldump contributes
+    # logical names and descriptions.
     descriptions = {}
     errors = []
     for segment in snapshot["segments"]:
@@ -107,6 +109,7 @@ def enrich_snapshot(snapshot, executable):
         if process.stderr.strip():
             errors.append(process.stderr.strip().splitlines()[-1])
 
+    # LSN is the stable key shared by the two independent decoders.
     matched = 0
     for record in snapshot["records"]:
         decoded = descriptions.get(record["lsn"])

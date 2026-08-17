@@ -127,6 +127,8 @@ def _add_record_to_spatial_heatmap(heatmap, segment, record):
     view_start = heatmap["file_offset"]
     view_end = view_start + heatmap["size"]
     touched = set()
+    # Count physical overlap, while counting a record only once in each bin
+    # when it has multiple fragments there.
     for fragment in record["fragments"]:
         if fragment["segment_id"] != segment["id"]:
             continue
@@ -263,6 +265,8 @@ def build_record_statistics(snapshot):
 
 
 def public_snapshot(snapshot, heatmaps=None, statistics=None):
+    # Keep startup metadata compact. Fragment rows and record layouts are
+    # requested only when needed.
     heatmaps = heatmaps or build_spatial_heatmaps(snapshot)
     statistics = statistics or build_record_statistics(snapshot)
     segments = []
@@ -368,6 +372,8 @@ class WalvizServer(ThreadingHTTPServer):
             self.pages_by_segment.setdefault(page["segment_id"], []).append(page)
         for pages in self.pages_by_segment.values():
             pages.sort(key=lambda page: page["index"])
+        # Compact integer pairs index each fragment without copying the full
+        # record into every page and segment list.
         self.segment_fragment_refs = {
             segment_id: array("I") for segment_id in self.segments
         }
@@ -490,6 +496,8 @@ class WalvizServer(ThreadingHTTPServer):
         else:
             reference_groups = (self.segment_fragment_refs[segment_id],)
 
+        # Unfiltered references are already ordered, so page them without
+        # constructing every result row.
         if not any((search, rmgr, fpi, crc_failure)):
             total = sum(len(references) // 2 for references in reference_groups)
             matched = []
@@ -560,6 +568,7 @@ class WalvizServer(ThreadingHTTPServer):
 
     def record_payload(self, record):
         record_id = record["id"]
+        # Decode layout and validate CRC once, then cache the resulting JSON.
         with self.record_lock:
             data = self.record_bytes.get(record_id)
             if data is None:
